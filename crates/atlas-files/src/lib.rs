@@ -239,7 +239,8 @@ pub trait DualPanelController: Send + Sync {
     ) -> AtlasResult<BatchOperationProgress>;
 }
 
-/// Validates that a single filename segment contains no path separators or traversal components.
+/// Validates that a single filename segment contains no path separators, drive prefixes,
+/// alternate data stream colons, or traversal components.
 pub fn validate_file_name(name: &str) -> AtlasResult<()> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
@@ -247,12 +248,20 @@ pub fn validate_file_name(name: &str) -> AtlasResult<()> {
             "file name must not be empty or relative traversal".to_owned(),
         ));
     }
-    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+    if name.contains('/') || name.contains('\\') || name.contains('\0') || name.contains(':') {
         return Err(AtlasError::PathViolation(
-            "file name must not contain path separators or NUL bytes".to_owned(),
+            "file name must not contain path separators, colons, or NUL bytes".to_owned(),
         ));
     }
-    Ok(())
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(seg)), None) if seg == std::ffi::OsStr::new(name) => {
+            Ok(())
+        }
+        _ => Err(AtlasError::PathViolation(
+            "file name must be a single normal path component".to_owned(),
+        )),
+    }
 }
 
 /// Atlas Files module implementation registered with [`atlas_core::ModuleRegistry`].
@@ -341,10 +350,14 @@ mod tests {
     fn file_name_validation_rejects_traversal_and_separators() {
         assert!(validate_file_name("report.pdf").is_ok());
         assert!(validate_file_name("").is_err());
+        assert!(validate_file_name("   ").is_err());
+        assert!(validate_file_name(".").is_err());
         assert!(validate_file_name("..").is_err());
         assert!(validate_file_name("sub/file.txt").is_err());
         assert!(validate_file_name("sub\\file.txt").is_err());
         assert!(validate_file_name("bad\0name").is_err());
+        assert!(validate_file_name("C:evil.txt").is_err());
+        assert!(validate_file_name("file.txt:stream").is_err());
     }
 
     #[tokio::test]

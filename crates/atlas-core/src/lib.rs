@@ -324,7 +324,46 @@ mod tests {
             .expect("info");
         assert_eq!(cancel_info.state, TaskState::Cancelled);
 
-        scheduler.shutdown(Duration::from_secs(1)).await;
+        assert!(scheduler.prune_finished_tasks() > 0);
+
+        // Non-cooperative task that ignores cancellation must be forcibly aborted on shutdown,
+        // including its inner work future (verified via Drop guard).
+        let started_notify = Arc::new(tokio::sync::Notify::new());
+        let dropped_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_clone = Arc::clone(&started_notify);
+        let dropped_clone = Arc::clone(&dropped_flag);
+
+        struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let stuck_handle = scheduler
+            .spawn_task(ModuleId::Indexer, "stuck-job", move |_ctx| async move {
+                let _guard = DropFlag(dropped_clone);
+                started_clone.notify_one();
+                std::future::pending::<()>().await;
+                Ok(())
+            })
+            .await
+            .expect("spawn stuck job");
+
+        started_notify.notified().await;
+        scheduler.shutdown(Duration::from_millis(50)).await;
+        // Yield briefly so Tokio finishes dropping the aborted inner task.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(
+            dropped_flag.load(Ordering::SeqCst),
+            "non-cooperative inner task must be aborted and dropped on shutdown"
+        );
+        assert_eq!(
+            scheduler.task_info(stuck_handle.id()).map(|i| i.state),
+            Some(TaskState::Cancelled)
+        );
     }
 
     #[tokio::test]
@@ -338,6 +377,18 @@ mod tests {
             .await
             .expect("load config");
         assert_eq!(loaded, cfg);
+
+        // Saving over an existing config file succeeds cleanly via backup swap
+        let mut updated = cfg.clone();
+        updated.resource_limits.max_concurrent_tasks = 8;
+        updated
+            .save_to_file(&cfg_path)
+            .await
+            .expect("overwrite config");
+        let reloaded = AppConfig::load_from_file(&cfg_path)
+            .await
+            .expect("reload config");
+        assert_eq!(reloaded.resource_limits.max_concurrent_tasks, 8);
 
         // Mobile must reject DesktopDualPanel (spec 13.4)
         let mut mobile_cfg = cfg.clone();
@@ -369,10 +420,26 @@ mod tests {
             PathBuf::from("atlas_root").join("notes").join("today.md")
         );
 
-        // Consent validation
+        // Consent validation: matching action required, mismatches and forged tokens rejected
         assert!(ConsentToken::confirm("   ").is_err());
         let token = ConsentToken::confirm("delete file").expect("consent");
         assert!(token.require_confirmed("delete file").is_ok());
+        assert!(matches!(
+            token.require_confirmed("delete vocabulary deck"),
+            Err(AtlasError::ConsentRequired { .. })
+        ));
+        assert!(matches!(
+            token.require_confirmed("   "),
+            Err(AtlasError::ConsentRequired { .. })
+        ));
+        let forged: ConsentToken = serde_json::from_str(
+            r#"{"action":"","confirmed_at":"2026-01-01T00:00:00Z","confirmed_by_user":true}"#,
+        )
+        .expect("deserialize forged token");
+        assert!(matches!(
+            forged.require_confirmed(""),
+            Err(AtlasError::ConsentRequired { .. })
+        ));
 
         // Sync panic isolation
         let isolated: AtlasResult<()> = isolate_sync(&ModuleId::Files, || {
@@ -384,7 +451,7 @@ mod tests {
         assert!(init_logging(&LogConfig::default()).is_ok());
         assert!(init_logging(&LogConfig::default()).is_ok());
 
-        // Real filesystem root boundary verification
+        // Real filesystem root boundary verification (including symlink escape & dangling symlink)
         let root_dir = tempfile::tempdir().expect("root tempdir");
         let outside_dir = tempfile::tempdir().expect("outside tempdir");
         let nested_file = root_dir.path().join("docs").join("note.md");
@@ -392,6 +459,41 @@ mod tests {
         assert!(validate_within_root(root_dir.path(), Path::new("docs/note.md")).is_ok());
         assert!(validate_within_root(root_dir.path(), Path::new("../escape.md")).is_err());
         assert!(validate_within_root(root_dir.path(), outside_dir.path()).is_err());
+
+        // Test symlink escape and dangling symlink rejection when OS allows creating symlinks
+        let dangling_link = root_dir.path().join("dangling_escape");
+        let outside_missing = outside_dir.path().join("does_not_exist.txt");
+        let outside_existing = outside_dir.path().join("secret.txt");
+        std::fs::write(&outside_existing, b"secret").expect("write outside file");
+        let escape_link = root_dir.path().join("live_escape");
+
+        #[cfg(unix)]
+        let symlink_attempt = (
+            std::os::unix::fs::symlink(&outside_missing, &dangling_link),
+            std::os::unix::fs::symlink(&outside_existing, &escape_link),
+        );
+        #[cfg(windows)]
+        let symlink_attempt = (
+            std::os::windows::fs::symlink_file(&outside_missing, &dangling_link),
+            std::os::windows::fs::symlink_file(&outside_existing, &escape_link),
+        );
+
+        if symlink_attempt.0.is_ok() {
+            assert!(matches!(
+                validate_within_root(root_dir.path(), &dangling_link),
+                Err(AtlasError::PathViolation(_))
+            ));
+            assert!(matches!(
+                validate_within_root(root_dir.path(), &dangling_link.join("child")),
+                Err(AtlasError::PathViolation(_))
+            ));
+        }
+        if symlink_attempt.1.is_ok() {
+            assert!(matches!(
+                validate_within_root(root_dir.path(), &escape_link),
+                Err(AtlasError::PathViolation(_))
+            ));
+        }
     }
 
     #[tokio::test]

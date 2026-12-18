@@ -40,9 +40,13 @@ impl ConsentToken {
         })
     }
 
-    /// Validates that this token represents an explicit user confirmation.
+    /// Validates that this token represents an explicit user confirmation for `expected_action`.
     pub fn require_confirmed(&self, expected_action: &str) -> AtlasResult<()> {
-        if !self.confirmed_by_user {
+        if !self.confirmed_by_user
+            || expected_action.trim().is_empty()
+            || self.action.trim().is_empty()
+            || self.action != expected_action
+        {
             return Err(AtlasError::ConsentRequired {
                 action: expected_action.to_owned(),
             });
@@ -201,38 +205,62 @@ pub fn validate_within_root(root: &Path, candidate: &Path) -> AtlasResult<PathBu
         ));
     }
 
-    if norm_root.exists() {
-        let canon_root = std::fs::canonicalize(&norm_root)
-            .map_err(|e| AtlasError::io("canonicalizing root directory", e))?;
+    match std::fs::symlink_metadata(&norm_root) {
+        Ok(_) => {
+            let canon_root = std::fs::canonicalize(&norm_root)
+                .map_err(|e| AtlasError::io("canonicalizing root directory", e))?;
 
-        // Walk up to the deepest existing ancestor so both existing targets and
-        // not-yet-created targets are protected against symlink escapes.
-        let mut existing = joined.as_path();
-        let mut tail_components = Vec::new();
-        while !existing.exists() {
-            if let Some(name) = existing.file_name() {
-                tail_components.push(name.to_os_string());
-            } else {
-                break;
-            }
-            match existing.parent() {
-                Some(parent) => existing = parent,
-                None => break,
+            // Walk up to the deepest existing filesystem entry (including dangling symlinks
+            // via `symlink_metadata`, continuing only on NotFound and propagating other errors)
+            // so neither existing targets nor dangling symlinks can escape `root`.
+            let mut existing = joined.as_path();
+            let mut tail_components = Vec::new();
+            let existing_meta = loop {
+                match std::fs::symlink_metadata(existing) {
+                    Ok(meta) => break Some(meta),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        if let Some(name) = existing.file_name() {
+                            tail_components.push(name.to_os_string());
+                        } else {
+                            break None;
+                        }
+                        match existing.parent() {
+                            Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
+                            _ => break None,
+                        }
+                    }
+                    Err(err) => {
+                        return Err(AtlasError::io("inspecting candidate ancestor", err));
+                    }
+                }
+            };
+
+            if let Some(meta) = existing_meta {
+                let mut resolved = match std::fs::canonicalize(existing) {
+                    Ok(path) => path,
+                    Err(_) if meta.file_type().is_symlink() => {
+                        return Err(AtlasError::PathViolation(
+                            "candidate path traverses a dangling symlink".to_owned(),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(AtlasError::io("canonicalizing candidate ancestor", e));
+                    }
+                };
+                if !resolved.starts_with(&canon_root) {
+                    return Err(AtlasError::PathViolation(
+                        "resolved path escapes root directory via symlink".to_owned(),
+                    ));
+                }
+                for part in tail_components.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
             }
         }
-
-        if existing.exists() {
-            let mut resolved = std::fs::canonicalize(existing)
-                .map_err(|e| AtlasError::io("canonicalizing candidate ancestor", e))?;
-            if !resolved.starts_with(&canon_root) {
-                return Err(AtlasError::PathViolation(
-                    "resolved path escapes root directory via symlink".to_owned(),
-                ));
-            }
-            for part in tail_components.into_iter().rev() {
-                resolved.push(part);
-            }
-            return Ok(resolved);
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(AtlasError::io("inspecting root directory", err));
         }
     }
 

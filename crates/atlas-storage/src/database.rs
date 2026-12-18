@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 
 use atlas_core::{AtlasError, AtlasResult};
 
@@ -202,13 +202,28 @@ impl SqliteStorage {
             .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
             .map_err(|e| AtlasError::Storage(format!("PRAGMA integrity_check failed: {e}")))?;
 
-        let schema_version: u32 = conn
+        let has_migrations_table: i64 = conn
             .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'atlas_schema_migrations'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                AtlasError::Storage(format!("failed to inspect sqlite_master: {e}"))
+            })?;
+
+        let schema_version: u32 = if has_migrations_table > 0 {
+            conn.query_row(
                 "SELECT COALESCE(MAX(version), 0) FROM atlas_schema_migrations",
                 [],
                 |row| row.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| {
+                AtlasError::Storage(format!("failed to query atlas_schema_migrations: {e}"))
+            })?
+        } else {
+            0
+        };
 
         Ok(DatabaseHealth {
             schema_version,
@@ -239,6 +254,11 @@ impl SqliteStorage {
         }
 
         let health = self.health_check_sync()?;
+        if !health.integrity_ok {
+            return Err(AtlasError::Storage(
+                "refusing to back up SQLite database that failed integrity_check".to_owned(),
+            ));
+        }
         let dest_str = destination.to_str().ok_or_else(|| {
             AtlasError::Validation("backup destination must be valid UTF-8".to_owned())
         })?;
@@ -316,17 +336,18 @@ impl StorageBackend for SqliteStorage {
     }
 
     async fn restore(&self, source: &Path) -> AtlasResult<()> {
-        if !source.exists() {
-            return Err(AtlasError::NotFound {
-                entity: "Backup".to_owned(),
-                id: source.display().to_string(),
-            });
-        }
         // Full restore workflow with active connection swap is implemented in Phase 1.
-        // In Phase 0 we validate that the backup is a readable, integrity-checked SQLite DB.
+        // In Phase 0 we verify existence and SQLite integrity on the blocking pool.
         let src = source.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            let verify_conn = Connection::open(&src).map_err(|e| {
+            if !src.exists() {
+                return Err(AtlasError::NotFound {
+                    entity: "Backup".to_owned(),
+                    id: src.display().to_string(),
+                });
+            }
+            let verify_conn = Connection::open_with_flags(&src, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| {
                 AtlasError::Storage(format!("failed to open backup for verification: {e}"))
             })?;
             let result: String = verify_conn

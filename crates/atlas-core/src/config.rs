@@ -249,13 +249,29 @@ impl AppConfig {
             .map_err(|e| AtlasError::io("writing temporary config file", e))?;
 
         if let Err(rename_err) = tokio::fs::rename(&tmp_path, path).await {
-            // On Windows, rename fails if target already exists; remove then rename safely.
-            if path.exists() {
-                let _ = tokio::fs::remove_file(path).await;
+            // On Windows, rename fails if target already exists; swap via sibling backup
+            // so the original config is preserved if replacement fails.
+            let target_exists = tokio::fs::try_exists(path).await.unwrap_or(false);
+            if target_exists {
+                let backup_name = format!(".atlas-config-bak-{}.tmp", uuid::Uuid::new_v4());
+                let backup_path = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map_or_else(|| PathBuf::from(&backup_name), |p| p.join(&backup_name));
+
+                if let Err(bak_err) = tokio::fs::rename(path, &backup_path).await {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(AtlasError::io("backing up existing config file", bak_err));
+                }
+
                 if let Err(retry_err) = tokio::fs::rename(&tmp_path, path).await {
+                    // Roll back original config before cleaning up temp file.
+                    let _ = tokio::fs::rename(&backup_path, path).await;
                     let _ = tokio::fs::remove_file(&tmp_path).await;
                     return Err(AtlasError::io("replacing config file", retry_err));
                 }
+
+                let _ = tokio::fs::remove_file(&backup_path).await;
             } else {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
                 return Err(AtlasError::io("renaming temporary config file", rename_err));

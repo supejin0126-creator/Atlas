@@ -7,9 +7,13 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
+
+/// Default maximum time to wait for a single module's [`Module::shutdown`] before isolating it.
+pub const DEFAULT_MODULE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 use crate::config::AppConfig;
 use crate::error::{panic_payload_message, AtlasError, AtlasResult, ModuleHealth};
@@ -247,19 +251,23 @@ impl ModuleRegistry {
 
         let join_res = tokio::spawn(async move {
             let res = instance.init(ctx).await;
-            (instance, res)
+            let health = if res.is_ok() {
+                Some(instance.health_check())
+            } else {
+                None
+            };
+            (instance, res, health)
         })
         .await;
 
         match join_res {
-            Ok((instance, Ok(()))) => {
-                let reported = instance.health_check();
+            Ok((instance, Ok(()), reported)) => {
                 self.modules[idx].instance = Some(instance);
-                self.set_health(idx, reported);
+                self.set_health(idx, reported.unwrap_or(ModuleHealth::Running));
                 tracing::info!(module = %id, "module initialized");
                 Ok(())
             }
-            Ok((instance, Err(err))) => {
+            Ok((instance, Err(err), _)) => {
                 let reason = err.to_string();
                 self.modules[idx].instance = Some(instance);
                 self.set_health(
@@ -334,11 +342,34 @@ impl ModuleRegistry {
             return Ok(());
         };
 
-        let join_res = tokio::spawn(async move {
+        let mut handle = tokio::spawn(async move {
             let res = instance.shutdown().await;
             (instance, res)
-        })
-        .await;
+        });
+
+        let join_res =
+            match tokio::time::timeout(DEFAULT_MODULE_SHUTDOWN_TIMEOUT, &mut handle).await {
+                Ok(res) => res,
+                Err(_) => {
+                    handle.abort();
+                    let _ = handle.await;
+                    let reason = format!(
+                        "module shutdown timed out after {}ms",
+                        DEFAULT_MODULE_SHUTDOWN_TIMEOUT.as_millis()
+                    );
+                    self.set_health(
+                        idx,
+                        ModuleHealth::Faulted {
+                            reason: reason.clone(),
+                        },
+                    );
+                    tracing::error!(module = %id, "module shutdown timed out and was isolated");
+                    return Err(AtlasError::ModuleOperationFailed {
+                        module: id.clone(),
+                        reason,
+                    });
+                }
+            };
 
         match join_res {
             Ok((instance, Ok(()))) => {

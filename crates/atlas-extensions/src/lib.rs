@@ -142,8 +142,28 @@ impl ExtensionManifest {
                 self.name
             )));
         }
+        if !is_mit_compatible_license(&self.license) {
+            return Err(AtlasError::PermissionDenied(format!(
+                "extension '{}' license '{}' is empty or incompatible with MIT (spec.md 22)",
+                self.name, self.license
+            )));
+        }
         Ok(())
     }
+}
+
+/// Checks that an SPDX license expression is non-empty and offers at least one
+/// non-copyleft (MIT-compatible) alternative per spec.md Section 22.
+fn is_mit_compatible_license(license: &str) -> bool {
+    let trimmed = license.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Evaluate top-level `OR` branches: if any branch has no strong/weak copyleft term, it is compatible.
+    trimmed.split(" OR ").any(|branch| {
+        let upper = branch.to_ascii_uppercase();
+        !upper.contains("GPL") && !upper.contains("AGPL") && !upper.contains("LGPL")
+    })
 }
 
 /// File parser plugin contract (spec.md 14.2).
@@ -346,12 +366,29 @@ mod tests {
 
         let ungranted = ExtensionManifest {
             granted_permissions: BTreeSet::new(),
-            ..valid
+            ..valid.clone()
         };
         assert!(matches!(
             ungranted.verify_execution_policy(HOST_EXTENSION_API_VERSION),
             Err(AtlasError::PermissionDenied(_))
         ));
+
+        let gpl_only = ExtensionManifest {
+            license: "GPL-3.0-only".to_owned(),
+            ..valid.clone()
+        };
+        assert!(matches!(
+            gpl_only.verify_execution_policy(HOST_EXTENSION_API_VERSION),
+            Err(AtlasError::PermissionDenied(_))
+        ));
+
+        let dual_mit = ExtensionManifest {
+            license: "MIT OR Apache-2.0".to_owned(),
+            ..valid
+        };
+        assert!(dual_mit
+            .verify_execution_policy(HOST_EXTENSION_API_VERSION)
+            .is_ok());
     }
 
     #[tokio::test]

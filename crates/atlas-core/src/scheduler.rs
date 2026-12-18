@@ -140,6 +140,15 @@ impl TaskHandle {
     }
 }
 
+/// Guard that aborts a spawned [`JoinHandle`] if the outer task is aborted or dropped.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Concurrency-bounded background task scheduler shared across Atlas modules.
 #[derive(Debug, Clone)]
 pub struct TaskScheduler {
@@ -223,11 +232,15 @@ impl TaskScheduler {
             inner: Arc::clone(&self.inner),
         };
 
+        // Hold handles lock across spawn + insert so task cleanup on completion
+        // is guaranteed to observe the inserted entry without racing.
+        let mut handles = self.inner.handles.lock().await;
         let join_handle = tokio::spawn(async move {
             // Acquire concurrency permit while respecting cancellation.
             let permit = tokio::select! {
                 () = task_cancel.cancelled() => {
                     set_task_state(&inner, task_id, TaskState::Cancelled);
+                    remove_handle(&inner, task_id).await;
                     return;
                 }
                 acquired = inner.semaphore.clone().acquire_owned() => {
@@ -235,6 +248,7 @@ impl TaskScheduler {
                         Ok(p) => p,
                         Err(_) => {
                             set_task_state(&inner, task_id, TaskState::Cancelled);
+                            remove_handle(&inner, task_id).await;
                             return;
                         }
                     }
@@ -244,13 +258,16 @@ impl TaskScheduler {
             if task_cancel.is_cancelled() {
                 drop(permit);
                 set_task_state(&inner, task_id, TaskState::Cancelled);
+                remove_handle(&inner, task_id).await;
                 return;
             }
 
             set_task_state(&inner, task_id, TaskState::Running);
 
-            // Spawn inner work so panics are caught cleanly via JoinHandle.
-            let worker_result = tokio::spawn(async move { work(ctx).await }).await;
+            // Spawn inner work wrapped in AbortOnDrop so aborting the outer task
+            // immediately aborts work(ctx) rather than detaching it.
+            let mut worker_guard = AbortOnDrop(tokio::spawn(async move { work(ctx).await }));
+            let worker_result = (&mut worker_guard.0).await;
             drop(permit);
 
             match worker_result {
@@ -294,12 +311,12 @@ impl TaskScheduler {
                     set_task_state(&inner, task_id, TaskState::Failed { reason });
                 }
             }
+
+            remove_handle(&inner, task_id).await;
         });
 
-        {
-            let mut handles = self.inner.handles.lock().await;
-            handles.insert(task_id, join_handle);
-        }
+        handles.insert(task_id, join_handle);
+        drop(handles);
 
         Ok(TaskHandle {
             id: task_id,
@@ -359,28 +376,55 @@ impl TaskScheduler {
             .unwrap_or_default()
     }
 
+    /// Removes finished (`Completed`, `Cancelled`, or `Failed`) metadata records
+    /// to prevent unbounded growth in long-running sessions.
+    #[must_use]
+    pub fn prune_finished_tasks(&self) -> usize {
+        if let Ok(mut guard) = self.inner.records.write() {
+            let before = guard.len();
+            guard.retain(|_, rec| matches!(rec.info.state, TaskState::Queued | TaskState::Running));
+            before.saturating_sub(guard.len())
+        } else {
+            0
+        }
+    }
+
     /// Cancels all tasks and waits up to `timeout` for them to exit cleanly.
     ///
-    /// Tasks that ignore cooperative cancellation past `timeout` are aborted.
+    /// Tasks that ignore cooperative cancellation past `timeout` are forcibly aborted
+    /// along with their inner worker futures.
     pub async fn shutdown(&self, timeout: Duration) {
         self.cancel_all();
-        let handles: Vec<JoinHandle<()>> = {
+        let handles: Vec<(TaskId, JoinHandle<()>)> = {
             let mut guard = self.inner.handles.lock().await;
-            guard.drain().map(|(_, h)| h).collect()
+            guard.drain().collect()
         };
 
         let deadline = tokio::time::Instant::now() + timeout;
-        for handle in handles {
+        for (task_id, mut handle) in handles {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 handle.abort();
+                let _ = handle.await;
+                set_task_state(&self.inner, task_id, TaskState::Cancelled);
                 continue;
             }
-            if tokio::time::timeout(remaining, handle).await.is_err() {
-                tracing::warn!("timed out waiting for background task during shutdown");
+            if tokio::time::timeout(remaining, &mut handle).await.is_err() {
+                tracing::warn!(
+                    task_id = %task_id,
+                    "timed out waiting for background task during shutdown; aborting"
+                );
+                handle.abort();
+                let _ = handle.await;
+                set_task_state(&self.inner, task_id, TaskState::Cancelled);
             }
         }
     }
+}
+
+async fn remove_handle(inner: &SchedulerInner, task_id: TaskId) {
+    let mut guard = inner.handles.lock().await;
+    guard.remove(&task_id);
 }
 
 fn set_task_state(inner: &SchedulerInner, task_id: TaskId, state: TaskState) {

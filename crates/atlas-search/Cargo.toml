@@ -3,7 +3,7 @@ name = "atlas-search"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Unified full-text and metadata search engine contracts for Atlas"
+description = "Unified full-text and metadata search engine backed by Tantivy for Atlas"
 
 [lints]
 workspace = true
@@ -11,10 +11,13 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 atlas-core.workspace = true
+atlas-indexer.workspace = true
+atlas-storage.workspace = true
 chrono.workspace = true
 serde.workspace = true
+tantivy.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio.workspace = true

@@ -11,6 +11,16 @@ use atlas_core::{
     ModuleId, TagId,
 };
 
+pub mod engine;
+pub mod query_parser;
+pub mod schema;
+
+pub use engine::TantivySearchEngine;
+pub use query_parser::{build_preview_snippet, parse_user_query, ParsedSearchInput};
+pub use schema::{
+    slug_to_target, target_to_slug, AtlasSearchSchema, TOKENIZER_NGRAM, TOKENIZER_WORD,
+};
+
 /// Searchable domain targets defined in spec.md Section 9.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -140,6 +150,12 @@ pub struct SearchDocument {
     pub size_bytes: Option<u64>,
     /// Optional modification timestamp.
     pub modified_at: Option<DateTime<Utc>>,
+    /// Associated tag identifiers for compound tag filtering.
+    #[serde(default)]
+    pub tag_ids: Vec<TagId>,
+    /// Associated collection identifiers for compound collection filtering.
+    #[serde(default)]
+    pub collection_ids: Vec<CollectionId>,
 }
 
 /// Single search result with preview snippet.

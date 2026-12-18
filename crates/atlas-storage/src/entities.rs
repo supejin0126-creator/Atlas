@@ -129,6 +129,17 @@ pub struct CollectionRecord {
     pub created_at: DateTime<Utc>,
 }
 
+/// `CollectionItem` join entity linking a [`CollectionRecord`] to a [`NodeRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionItemRecord {
+    /// Parent collection identifier.
+    pub collection_id: CollectionId,
+    /// Member node identifier.
+    pub node_id: NodeId,
+    /// Timestamp when added to the collection.
+    pub added_at: DateTime<Utc>,
+}
+
 /// `Sound` entity: registered soundboard audio entry (spec.md 6.4 & 11.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SoundRecord {

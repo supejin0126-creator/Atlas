@@ -2,10 +2,12 @@
 //! and [`atlas_indexer::GraphIndexSink`] integration (spec.md 10.2–10.6 & 18.3).
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 
 use atlas_core::{
     AtlasError, AtlasEvent, AtlasResult, EdgeId, EventBus, FileId, ModuleId, NodeId, TagId,
@@ -39,15 +41,17 @@ pub struct NodeFilter {
 pub struct SqliteGraphService {
     storage: SqliteStorage,
     events: Option<EventBus>,
+    sync_lock: Arc<Mutex<()>>,
 }
 
 impl SqliteGraphService {
     /// Creates a new graph service backed by `storage`.
     #[must_use]
-    pub const fn new(storage: SqliteStorage) -> Self {
+    pub fn new(storage: SqliteStorage) -> Self {
         Self {
             storage,
             events: None,
+            sync_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -193,6 +197,10 @@ impl SqliteGraphService {
         Ok(None)
     }
 
+    pub(crate) fn sync_lock(&self) -> &Arc<Mutex<()>> {
+        &self.sync_lock
+    }
+
     pub(crate) fn publish_graph_updated(&self, nodes_changed: u64, edges_changed: u64) {
         if let Some(bus) = &self.events {
             bus.publish(
@@ -332,6 +340,9 @@ impl GraphLayoutStore for SqliteGraphService {
 #[async_trait]
 impl GraphIndexSink for SqliteGraphService {
     async fn on_file_indexed(&self, file: &FileRecord) -> AtlasResult<()> {
+        // Serialize file/folder lookup-and-create across concurrent indexer workers
+        // so simultaneous files in the same folder never create duplicate Folder nodes.
+        let _guard = self.sync_lock.lock().await;
         let now = Utc::now();
         let file_node = match self.find_node_by_file_id(file.id).await? {
             Some(mut existing) => {
@@ -375,6 +386,23 @@ impl GraphIndexSink for SqliteGraphService {
                 };
 
                 let existing_edges = self.edges_for_node(file_node.id).await?;
+                // Prune stale automatic FolderHierarchy edges if the file moved to a different folder,
+                // strictly preserving manual edges (spec.md 10.5).
+                for edge in &existing_edges {
+                    if !edge.is_protected_from_auto_refresh()
+                        && edge.target == file_node.id
+                        && edge.source != folder_id
+                        && matches!(
+                            edge.origin,
+                            EdgeOrigin::Auto {
+                                rule: AutoLinkRule::FolderHierarchy,
+                                ..
+                            }
+                        )
+                    {
+                        let _ = self.storage.delete_edge(edge.id).await?;
+                    }
+                }
                 let already_linked = existing_edges.iter().any(|e| {
                     e.source == folder_id
                         && e.target == file_node.id
@@ -401,6 +429,7 @@ impl GraphIndexSink for SqliteGraphService {
     }
 
     async fn on_file_removed(&self, file_id: FileId) -> AtlasResult<()> {
+        let _guard = self.sync_lock.lock().await;
         // Remove only automatic edges touching the removed file's node; preserve all manual links (spec.md 10.5).
         let Some(node) = self.find_node_by_file_id(file_id).await? else {
             return Ok(());

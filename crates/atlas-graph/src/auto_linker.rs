@@ -131,6 +131,7 @@ struct CandidateEdge {
 #[async_trait]
 impl AutoLinkEngine for LocalAutoLinkEngine {
     async fn recompute_auto_links(&self) -> AtlasResult<u64> {
+        let _sync_guard = self.graph.sync_lock().lock().await;
         let storage = self.graph.storage();
         let mut nodes = self.graph.list_all_nodes().await?;
         let files = storage.list_files(false).await?;

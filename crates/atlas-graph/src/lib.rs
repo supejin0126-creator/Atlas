@@ -346,4 +346,59 @@ mod tests {
             Some(ModuleHealth::Stopped)
         );
     }
+
+    #[tokio::test]
+    async fn concurrent_on_file_indexed_creates_single_folder_node_without_races() {
+        use std::path::PathBuf;
+
+        use atlas_indexer::GraphIndexSink;
+        use atlas_storage::{FileRecord, MetadataStore, SqliteStorage, StorageBackend};
+
+        let storage = SqliteStorage::open_in_memory().expect("sqlite");
+        storage.initialize().await.expect("init");
+        let service = SqliteGraphService::new(storage.clone());
+
+        let mut files = Vec::new();
+        for i in 0..8 {
+            let rec = FileRecord {
+                id: FileId::new(),
+                path: PathBuf::from(format!("/workspace/shared_dir/doc_{i}.md")),
+                name: format!("doc_{i}.md"),
+                extension: Some("md".to_owned()),
+                size_bytes: 128,
+                content_hash: None,
+                modified_at: Some(Utc::now()),
+                indexed_at: Some(Utc::now()),
+                is_missing: false,
+            };
+            storage.upsert_file(&rec).await.expect("upsert file");
+            files.push(rec);
+        }
+
+        let mut handles = Vec::new();
+        for file in files {
+            let svc = service.clone();
+            handles.push(tokio::spawn(async move {
+                svc.on_file_indexed(&file).await.expect("on_file_indexed");
+            }));
+        }
+        for h in handles {
+            h.await.expect("join");
+        }
+
+        let nodes = service.list_all_nodes().await.expect("list nodes");
+        let folders: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Folder)
+            .collect();
+        let file_nodes: Vec<_> = nodes.iter().filter(|n| n.kind == NodeKind::File).collect();
+        assert_eq!(folders.len(), 1, "expected exactly one shared Folder node");
+        assert_eq!(file_nodes.len(), 8, "expected eight distinct File nodes");
+
+        let folder_edges = service
+            .edges_for_node(folders[0].id)
+            .await
+            .expect("folder edges");
+        assert_eq!(folder_edges.len(), 8);
+    }
 }

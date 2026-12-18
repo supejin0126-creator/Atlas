@@ -1,0 +1,240 @@
+//! Security and data-safety primitives shared across Atlas modules.
+//!
+//! Covers spec.md Sections 2.4 and 17:
+//! - Explicit user consent tokens for destructive actions
+//! - Redacted wrappers preventing sensitive user content from entering logs
+//! - Cross-platform path traversal and symlink boundary checks
+
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AtlasError, AtlasResult};
+
+/// Explicit confirmation token required before executing destructive operations
+/// such as deleting files, soundboard items, or vocabulary decks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsentToken {
+    action: String,
+    confirmed_at: DateTime<Utc>,
+    confirmed_by_user: bool,
+}
+
+impl ConsentToken {
+    /// Creates an explicitly confirmed consent token for a named destructive action.
+    ///
+    /// Returns [`AtlasError::Validation`] if `action` is empty or whitespace-only.
+    pub fn confirm(action: impl Into<String>) -> AtlasResult<Self> {
+        let action = action.into();
+        if action.trim().is_empty() {
+            return Err(AtlasError::Validation(
+                "consent action description must not be empty".to_owned(),
+            ));
+        }
+        Ok(Self {
+            action,
+            confirmed_at: Utc::now(),
+            confirmed_by_user: true,
+        })
+    }
+
+    /// Validates that this token represents an explicit user confirmation.
+    pub fn require_confirmed(&self, expected_action: &str) -> AtlasResult<()> {
+        if !self.confirmed_by_user {
+            return Err(AtlasError::ConsentRequired {
+                action: expected_action.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Returns the action string associated with this confirmation.
+    #[must_use]
+    pub fn action(&self) -> &str {
+        &self.action
+    }
+
+    /// Returns the UTC timestamp when consent was granted.
+    #[must_use]
+    pub const fn confirmed_at(&self) -> DateTime<Utc> {
+        self.confirmed_at
+    }
+}
+
+/// Wrapper for sensitive user content (notes, document excerpts, private memos)
+/// that guarantees raw content is never emitted by [`fmt::Debug`] or [`fmt::Display`].
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Redacted<T>(T);
+
+impl<T> Redacted<T> {
+    /// Wraps a sensitive value.
+    #[must_use]
+    pub const fn new(value: T) -> Self {
+        Self(value)
+    }
+
+    /// Accesses the inner value explicitly when performing local domain processing.
+    #[must_use]
+    pub const fn expose(&self) -> &T {
+        &self.0
+    }
+
+    /// Consumes the wrapper and returns the inner value.
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T> fmt::Debug for Redacted<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl<T> fmt::Display for Redacted<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Lexically normalizes a path by resolving `.` and `..` without touching the filesystem.
+///
+/// Returns an error if the path contains a NUL byte or attempts to traverse above root.
+pub fn normalize_lexical(path: &Path) -> AtlasResult<PathBuf> {
+    if path.to_string_lossy().contains('\0') {
+        return Err(AtlasError::PathViolation(
+            "path contains NUL byte".to_owned(),
+        ));
+    }
+
+    let mut normalized = PathBuf::new();
+    let mut normal_depth: usize = 0;
+
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                normalized.push(prefix.as_os_str());
+            }
+            Component::RootDir => {
+                normalized.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth == 0 {
+                    return Err(AtlasError::PathViolation(
+                        "path traversal above base boundary is forbidden".to_owned(),
+                    ));
+                }
+                normalized.pop();
+                normal_depth -= 1;
+            }
+            Component::Normal(part) => {
+                normalized.push(part);
+                normal_depth += 1;
+            }
+        }
+    }
+
+    Ok(normalized)
+}
+
+/// Joins a relative user-supplied path onto `base` while blocking traversal attacks.
+///
+/// Rejects:
+/// - NUL bytes
+/// - Absolute paths or Windows drive/UNC prefixes in `relative`
+/// - `..` components that would escape `base`
+pub fn sanitize_relative_path(base: &Path, relative: &Path) -> AtlasResult<PathBuf> {
+    if base.to_string_lossy().contains('\0') || relative.to_string_lossy().contains('\0') {
+        return Err(AtlasError::PathViolation(
+            "path contains NUL byte".to_owned(),
+        ));
+    }
+
+    let mut safe_rel = PathBuf::new();
+    let mut depth: usize = 0;
+
+    for component in relative.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(AtlasError::PathViolation(
+                    "relative path must not contain root or drive prefix".to_owned(),
+                ));
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return Err(AtlasError::PathViolation(
+                        "relative path escapes base directory".to_owned(),
+                    ));
+                }
+                safe_rel.pop();
+                depth -= 1;
+            }
+            Component::Normal(part) => {
+                safe_rel.push(part);
+                depth += 1;
+            }
+        }
+    }
+
+    Ok(base.join(safe_rel))
+}
+
+/// Verifies that `candidate` stays within `root`, checking canonicalized filesystem paths
+/// when both `root` and an existing ancestor of `candidate` exist (defending against symlink escapes).
+pub fn validate_within_root(root: &Path, candidate: &Path) -> AtlasResult<PathBuf> {
+    let norm_root = normalize_lexical(root)?;
+    let joined = if candidate.is_absolute() {
+        normalize_lexical(candidate)?
+    } else {
+        sanitize_relative_path(&norm_root, candidate)?
+    };
+
+    if !joined.starts_with(&norm_root) {
+        return Err(AtlasError::PathViolation(
+            "candidate path is outside allowed root directory".to_owned(),
+        ));
+    }
+
+    if norm_root.exists() {
+        let canon_root = std::fs::canonicalize(&norm_root)
+            .map_err(|e| AtlasError::io("canonicalizing root directory", e))?;
+
+        // Walk up to the deepest existing ancestor so both existing targets and
+        // not-yet-created targets are protected against symlink escapes.
+        let mut existing = joined.as_path();
+        let mut tail_components = Vec::new();
+        while !existing.exists() {
+            if let Some(name) = existing.file_name() {
+                tail_components.push(name.to_os_string());
+            } else {
+                break;
+            }
+            match existing.parent() {
+                Some(parent) => existing = parent,
+                None => break,
+            }
+        }
+
+        if existing.exists() {
+            let mut resolved = std::fs::canonicalize(existing)
+                .map_err(|e| AtlasError::io("canonicalizing candidate ancestor", e))?;
+            if !resolved.starts_with(&canon_root) {
+                return Err(AtlasError::PathViolation(
+                    "resolved path escapes root directory via symlink".to_owned(),
+                ));
+            }
+            for part in tail_components.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Ok(resolved);
+        }
+    }
+
+    Ok(joined)
+}

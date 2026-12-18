@@ -1,0 +1,20 @@
+[package]
+name = "atlas-vocabulary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Personal English vocabulary decks, study modes, spaced repetition, and offline pronunciation contracts for Atlas"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+atlas-core.workspace = true
+chrono.workspace = true
+serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

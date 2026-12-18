@@ -1,0 +1,20 @@
+[package]
+name = "atlas-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "2D knowledge graph nodes, edges, auto/manual linking, and layout contracts for Atlas"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+atlas-core.workspace = true
+chrono.workspace = true
+serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

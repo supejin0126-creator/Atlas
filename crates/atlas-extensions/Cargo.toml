@@ -1,0 +1,19 @@
+[package]
+name = "atlas-extensions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Versioned plugin API, permission boundaries, and optional future local AI contracts for Atlas"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+atlas-core.workspace = true
+serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

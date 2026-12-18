@@ -1,0 +1,405 @@
+//! Atlas Core — foundational runtime, error boundaries, configuration, event bus,
+//! module registry, task scheduler, logging, and security primitives.
+
+pub mod config;
+pub mod error;
+pub mod events;
+pub mod id;
+pub mod logging;
+pub mod module;
+pub mod scheduler;
+pub mod security;
+pub mod state;
+
+pub use config::{AppConfig, LogConfig, PlatformKind, ResourceLimits, UiLayoutMode};
+pub use error::{isolate_async, isolate_sync, AtlasError, AtlasResult, ModuleHealth};
+pub use events::{
+    AtlasEvent, EventBus, EventEnvelope, EventSubscriber, FileChangeKind, PlaybackEventState,
+};
+pub use id::{
+    CollectionId, EdgeId, ExtensionId, FileId, IndexJobId, LearningRecordId, ModuleId, NodeId,
+    SoundId, TagId, TaskId, VocabularyDeckId, VocabularyId,
+};
+pub use logging::init_logging;
+pub use module::{Module, ModuleContext, ModuleDescriptor, ModuleRegistry};
+pub use scheduler::{TaskContext, TaskHandle, TaskInfo, TaskProgress, TaskScheduler, TaskState};
+pub use security::{
+    normalize_lexical, sanitize_relative_path, validate_within_root, ConsentToken, Redacted,
+};
+pub use state::{AppLifecycleState, AppState};
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+
+    use super::*;
+
+    struct HealthyModule {
+        id: ModuleId,
+        init_count: Arc<AtomicUsize>,
+        shutdown_count: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Module for HealthyModule {
+        fn descriptor(&self) -> ModuleDescriptor {
+            ModuleDescriptor {
+                id: self.id.clone(),
+                name: "Healthy",
+                version: "0.1.0",
+                description: "Healthy test module",
+            }
+        }
+
+        async fn init(&mut self, _ctx: ModuleContext) -> AtlasResult<()> {
+            self.init_count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) -> AtlasResult<()> {
+            self.shutdown_count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct FailingInitModule;
+
+    #[async_trait]
+    impl Module for FailingInitModule {
+        fn descriptor(&self) -> ModuleDescriptor {
+            ModuleDescriptor {
+                id: ModuleId::Custom("failing-init".to_owned()),
+                name: "FailingInit",
+                version: "0.1.0",
+                description: "Always fails init",
+            }
+        }
+
+        async fn init(&mut self, _ctx: ModuleContext) -> AtlasResult<()> {
+            Err(AtlasError::Internal("simulated init failure".to_owned()))
+        }
+
+        async fn shutdown(&mut self) -> AtlasResult<()> {
+            Ok(())
+        }
+    }
+
+    struct PanickingModule;
+
+    #[async_trait]
+    impl Module for PanickingModule {
+        fn descriptor(&self) -> ModuleDescriptor {
+            ModuleDescriptor {
+                id: ModuleId::Custom("panicking-mod".to_owned()),
+                name: "Panicking",
+                version: "0.1.0",
+                description: "Panics during init",
+            }
+        }
+
+        async fn init(&mut self, _ctx: ModuleContext) -> AtlasResult<()> {
+            panic!("simulated module panic");
+        }
+
+        async fn shutdown(&mut self) -> AtlasResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn module_failure_and_panic_are_isolated_from_healthy_modules() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = AppState::new(AppConfig::for_data_dir(dir.path())).expect("app state");
+
+        let init_count = Arc::new(AtomicUsize::new(0));
+        let shutdown_count = Arc::new(AtomicUsize::new(0));
+
+        state
+            .register_module(Box::new(FailingInitModule))
+            .await
+            .expect("register failing");
+        state
+            .register_module(Box::new(PanickingModule))
+            .await
+            .expect("register panicking");
+        state
+            .register_module(Box::new(HealthyModule {
+                id: ModuleId::Files,
+                init_count: Arc::clone(&init_count),
+                shutdown_count: Arc::clone(&shutdown_count),
+            }))
+            .await
+            .expect("register healthy");
+
+        let results = state.start().await.expect("start app");
+        assert_eq!(results.len(), 3);
+        assert!(results[0].1.is_err());
+        assert!(matches!(results[1].1, Err(AtlasError::ModulePanic { .. })));
+        assert!(results[2].1.is_ok());
+
+        assert_eq!(init_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state.module_status(&ModuleId::Files).await,
+            Some(ModuleHealth::Running)
+        );
+        assert!(matches!(
+            state
+                .module_status(&ModuleId::Custom("panicking-mod".to_owned()))
+                .await,
+            Some(ModuleHealth::Faulted { .. })
+        ));
+
+        // Enable / disable lifecycle on healthy module
+        state
+            .disable_module(&ModuleId::Files)
+            .await
+            .expect("disable files");
+        assert_eq!(shutdown_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state.module_status(&ModuleId::Files).await,
+            Some(ModuleHealth::Disabled)
+        );
+
+        state
+            .enable_module(&ModuleId::Files)
+            .await
+            .expect("re-enable files");
+        assert_eq!(init_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            state.module_status(&ModuleId::Files).await,
+            Some(ModuleHealth::Running)
+        );
+
+        state
+            .shutdown(Duration::from_secs(2))
+            .await
+            .expect("shutdown");
+        assert_eq!(shutdown_count.load(Ordering::SeqCst), 2);
+        assert_eq!(state.lifecycle_state(), AppLifecycleState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn duplicate_module_registration_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = AppState::new(AppConfig::for_data_dir(dir.path())).expect("app state");
+
+        let make = || {
+            Box::new(HealthyModule {
+                id: ModuleId::Graph,
+                init_count: Arc::new(AtomicUsize::new(0)),
+                shutdown_count: Arc::new(AtomicUsize::new(0)),
+            })
+        };
+
+        state.register_module(make()).await.expect("first register");
+        let err = state
+            .register_module(make())
+            .await
+            .expect_err("duplicate must fail");
+        assert!(matches!(err, AtlasError::ModuleAlreadyRegistered(_)));
+    }
+
+    #[tokio::test]
+    async fn event_bus_delivers_events_and_handles_lag_gracefully() {
+        let bus = EventBus::new(16);
+        let mut sub = bus.subscribe();
+
+        let file_id = FileId::new();
+        let delivered = bus.publish(
+            ModuleId::Files,
+            AtlasEvent::FileChanged {
+                file_id,
+                change: FileChangeKind::Created,
+            },
+        );
+        assert_eq!(delivered, 1);
+
+        let envelope = sub.recv().await.expect("receive event");
+        assert_eq!(envelope.source, ModuleId::Files);
+        assert_eq!(
+            envelope.event,
+            AtlasEvent::FileChanged {
+                file_id,
+                change: FileChangeKind::Created,
+            }
+        );
+
+        // Overflow channel capacity to verify Lagged recovery
+        for i in 0..40_u64 {
+            bus.publish(
+                ModuleId::Indexer,
+                AtlasEvent::IndexProgress {
+                    job_id: IndexJobId::new(),
+                    processed: i,
+                    total: Some(40),
+                },
+            );
+        }
+        let recovered = sub.recv().await.expect("must recover after lag");
+        assert_eq!(recovered.source, ModuleId::Indexer);
+    }
+
+    #[tokio::test]
+    async fn scheduler_enforces_concurrency_cancellation_and_panic_isolation() {
+        let root = tokio_util::sync::CancellationToken::new();
+        let scheduler = TaskScheduler::new(2, root);
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let h = scheduler
+                .spawn_task(
+                    ModuleId::Indexer,
+                    format!("job-{i}"),
+                    move |ctx| async move {
+                        let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(current, Ordering::SeqCst);
+                        ctx.report_progress(1, Some(2));
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        ctx.report_progress(2, Some(2));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+                .await
+                .expect("spawn job");
+            handles.push(h);
+        }
+
+        for h in handles {
+            let info = scheduler
+                .wait_for(h.id())
+                .await
+                .expect("wait")
+                .expect("info");
+            assert_eq!(info.state, TaskState::Completed);
+            assert_eq!(
+                info.progress,
+                Some(TaskProgress {
+                    processed: 2,
+                    total: Some(2),
+                })
+            );
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+
+        // Panicking background task is isolated
+        let panic_handle = scheduler
+            .spawn_task(ModuleId::Indexer, "panic-job", |_ctx| async move {
+                panic!("boom");
+            })
+            .await
+            .expect("spawn panic job");
+        let panic_info = scheduler
+            .wait_for(panic_handle.id())
+            .await
+            .expect("wait")
+            .expect("info");
+        assert!(matches!(panic_info.state, TaskState::Failed { .. }));
+
+        // Cooperative cancellation works
+        let cancel_handle = scheduler
+            .spawn_task(ModuleId::Indexer, "cancel-job", |ctx| async move {
+                ctx.cancel_token().cancelled().await;
+                Err(AtlasError::Cancelled("cancelled by user".to_owned()))
+            })
+            .await
+            .expect("spawn cancel job");
+        scheduler
+            .cancel_task(cancel_handle.id())
+            .expect("cancel task");
+        let cancel_info = scheduler
+            .wait_for(cancel_handle.id())
+            .await
+            .expect("wait")
+            .expect("info");
+        assert_eq!(cancel_info.state, TaskState::Cancelled);
+
+        scheduler.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn config_validation_and_persistence_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("atlas.config.json");
+        let cfg = AppConfig::for_data_dir(dir.path());
+        cfg.save_to_file(&cfg_path).await.expect("save config");
+
+        let loaded = AppConfig::load_from_file(&cfg_path)
+            .await
+            .expect("load config");
+        assert_eq!(loaded, cfg);
+
+        // Mobile must reject DesktopDualPanel (spec 13.4)
+        let mut mobile_cfg = cfg.clone();
+        mobile_cfg.platform = PlatformKind::Android;
+        mobile_cfg.ui_mode = UiLayoutMode::DesktopDualPanel;
+        assert!(mobile_cfg.validate().is_err());
+
+        // Redaction guard cannot be disabled (spec 17.4)
+        let mut unsafe_log_cfg = cfg;
+        unsafe_log_cfg.logging.redact_user_content = false;
+        assert!(unsafe_log_cfg.validate().is_err());
+    }
+
+    #[test]
+    fn security_primitives_block_traversal_and_redact_sensitive_content() {
+        let secret = Redacted::new("private user diary content".to_owned());
+        assert_eq!(format!("{secret}"), "[REDACTED]");
+        assert_eq!(format!("{secret:?}"), "[REDACTED]");
+        assert_eq!(secret.expose(), "private user diary content");
+
+        let base = Path::new("atlas_root");
+        assert!(sanitize_relative_path(base, Path::new("../escape.txt")).is_err());
+        assert!(sanitize_relative_path(base, Path::new("a/../../escape.txt")).is_err());
+        assert!(sanitize_relative_path(base, Path::new("/etc/passwd")).is_err());
+        let ok = sanitize_relative_path(base, Path::new("notes/sub/../today.md"))
+            .expect("safe nested relative path");
+        assert_eq!(
+            ok,
+            PathBuf::from("atlas_root").join("notes").join("today.md")
+        );
+
+        // Consent validation
+        assert!(ConsentToken::confirm("   ").is_err());
+        let token = ConsentToken::confirm("delete file").expect("consent");
+        assert!(token.require_confirmed("delete file").is_ok());
+
+        // Sync panic isolation
+        let isolated: AtlasResult<()> = isolate_sync(&ModuleId::Files, || {
+            panic!("sync boom");
+        });
+        assert!(matches!(isolated, Err(AtlasError::ModulePanic { .. })));
+
+        // Logging init is idempotent and enforces redaction
+        assert!(init_logging(&LogConfig::default()).is_ok());
+        assert!(init_logging(&LogConfig::default()).is_ok());
+
+        // Real filesystem root boundary verification
+        let root_dir = tempfile::tempdir().expect("root tempdir");
+        let outside_dir = tempfile::tempdir().expect("outside tempdir");
+        let nested_file = root_dir.path().join("docs").join("note.md");
+        assert!(validate_within_root(root_dir.path(), &nested_file).is_ok());
+        assert!(validate_within_root(root_dir.path(), Path::new("docs/note.md")).is_ok());
+        assert!(validate_within_root(root_dir.path(), Path::new("../escape.md")).is_err());
+        assert!(validate_within_root(root_dir.path(), outside_dir.path()).is_err());
+    }
+
+    #[tokio::test]
+    async fn isolate_async_catches_panics() {
+        let res: AtlasResult<()> = isolate_async(&ModuleId::Search, async {
+            panic!("async boom");
+        })
+        .await;
+        assert!(matches!(res, Err(AtlasError::ModulePanic { .. })));
+    }
+}

@@ -1,0 +1,47 @@
+# Rust build artifacts
+# Note: Cargo.lock is intentionally tracked for reproducible application builds.
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Frontend (Tauri UI)
+node_modules/
+dist/
+dist-ssr/
+.vite/
+*.tsbuildinfo
+.pnpm-store/
+
+# Android / Tauri mobile build artifacts
+**/gen/android/app/build/
+**/gen/android/build/
+**/gen/android/.gradle/
+**/gen/android/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Local SQLite databases and runtime index data
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Logs and temporary files
+*.log
+tmp/
+.tmp/
+
+# OS and IDE noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*.swo

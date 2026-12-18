@@ -12,6 +12,19 @@ use atlas_core::{
     ModuleHealth, ModuleId, PlatformKind,
 };
 
+pub mod discovery;
+pub mod extractors;
+pub mod pipeline;
+pub mod watcher;
+
+pub use discovery::{default_protected_os_exclusions, is_network_path, LocalFileDiscoverer};
+pub use extractors::{ContentExtractorRegistry, LocalMetadataExtractor, PlainTextContentExtractor};
+pub use pipeline::{
+    normalize_extracted_text, GraphIndexSink, IndexSingleOutcome, LocalIndexingController,
+    SearchIndexSink,
+};
+pub use watcher::{map_notify_event, FilesystemWatcher};
+
 /// Platform-appropriate indexing scope (spec.md 8.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

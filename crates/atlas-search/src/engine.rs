@@ -36,6 +36,9 @@ const MAX_COLLECTED_CANDIDATES: usize = 10_000;
 /// Maximum characters included in each [`SearchHit::preview`] snippet.
 const PREVIEW_MAX_CHARS: usize = 160;
 
+/// Maximum characters per query term expanded into n-gram `TermQuery` clauses.
+const MAX_NGRAM_QUERY_CHARS: usize = 128;
+
 /// Unified local search engine powered by Tantivy (zero cloud or AI dependencies).
 #[derive(Clone)]
 pub struct TantivySearchEngine {
@@ -82,8 +85,9 @@ impl TantivySearchEngine {
                 Ok(existing) if existing.schema() == atlas_schema.schema => existing,
                 Ok(_) | Err(_) => {
                     tracing::warn!(
-                        "existing Tantivy index schema mismatch or corruption; recreating clean index"
+                        "existing Tantivy index schema mismatch or corruption; clearing and recreating clean index"
                     );
+                    clear_directory_contents(index_dir)?;
                     let fresh_dir = MmapDirectory::open(index_dir).map_err(|e| {
                         AtlasError::Storage(format!("failed to reopen Tantivy directory: {e}"))
                     })?;
@@ -143,16 +147,23 @@ impl TantivySearchEngine {
                 .lock()
                 .map_err(|_| AtlasError::Internal("Tantivy writer mutex poisoned".to_owned()))?;
             let count = documents.len() as u64;
-            for document in &documents {
-                writer.delete_term(Term::from_field_text(this.schema.doc_id, &document.doc_id));
-                let tantivy_doc = to_tantivy_document(&this.schema, document);
-                writer.add_document(tantivy_doc).map_err(|e| {
-                    AtlasError::Storage(format!("failed to add Tantivy document: {e}"))
+            let write_res: AtlasResult<()> = (|| {
+                for document in &documents {
+                    writer.delete_term(Term::from_field_text(this.schema.doc_id, &document.doc_id));
+                    let tantivy_doc = to_tantivy_document(&this.schema, document);
+                    writer.add_document(tantivy_doc).map_err(|e| {
+                        AtlasError::Storage(format!("failed to add Tantivy document: {e}"))
+                    })?;
+                }
+                writer.commit().map_err(|e| {
+                    AtlasError::Storage(format!("failed to commit Tantivy batch: {e}"))
                 })?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = writer.rollback();
+                return Err(err);
             }
-            writer
-                .commit()
-                .map_err(|e| AtlasError::Storage(format!("failed to commit Tantivy batch: {e}")))?;
             this.reader.reload().map_err(|e| {
                 AtlasError::Storage(format!("failed to reload Tantivy reader: {e}"))
             })?;
@@ -210,21 +221,13 @@ impl TantivySearchEngine {
                 continue;
             }
 
-            let preview_source = body
-                .as_deref()
-                .filter(|b| !b.trim().is_empty())
-                .or(path.as_deref())
-                .unwrap_or(&title);
-            let preview = build_preview_snippet(preview_source, &snippet_terms, PREVIEW_MAX_CHARS);
-
             candidates.push(ScoredCandidate {
-                hit: SearchHit {
-                    doc_id,
-                    target,
-                    title,
-                    preview,
-                    score,
-                },
+                doc_id,
+                target,
+                title,
+                body,
+                path,
+                score,
                 size_bytes,
                 modified_at_secs,
             });
@@ -233,11 +236,28 @@ impl TantivySearchEngine {
         sort_candidates(&mut candidates, query.sort);
 
         let total_hits = candidates.len() as u64;
+        // Defer preview snippet allocation until after sorting and pagination (spec.md 18.2).
         let hits: Vec<SearchHit> = candidates
             .into_iter()
             .skip(query.offset)
             .take(query.limit)
-            .map(|c| c.hit)
+            .map(|c| {
+                let preview_source = c
+                    .body
+                    .as_deref()
+                    .filter(|b| !b.trim().is_empty())
+                    .or(c.path.as_deref())
+                    .unwrap_or(&c.title);
+                let preview =
+                    build_preview_snippet(preview_source, &snippet_terms, PREVIEW_MAX_CHARS);
+                SearchHit {
+                    doc_id: c.doc_id,
+                    target: c.target,
+                    title: c.title,
+                    preview,
+                    score: c.score,
+                }
+            })
             .collect();
 
         Ok(SearchResponse {
@@ -249,7 +269,12 @@ impl TantivySearchEngine {
 }
 
 struct ScoredCandidate {
-    hit: SearchHit,
+    doc_id: String,
+    target: SearchTarget,
+    title: String,
+    body: Option<String>,
+    path: Option<String>,
+    score: f32,
     size_bytes: Option<u64>,
     modified_at_secs: Option<i64>,
 }
@@ -274,14 +299,21 @@ impl SearchEngine for TantivySearchEngine {
                 .writer
                 .lock()
                 .map_err(|_| AtlasError::Internal("Tantivy writer mutex poisoned".to_owned()))?;
-            writer.delete_term(Term::from_field_text(this.schema.doc_id, &document.doc_id));
-            let tantivy_doc = to_tantivy_document(&this.schema, &document);
-            writer
-                .add_document(tantivy_doc)
-                .map_err(|e| AtlasError::Storage(format!("failed to add Tantivy document: {e}")))?;
-            writer
-                .commit()
-                .map_err(|e| AtlasError::Storage(format!("failed to commit Tantivy index: {e}")))?;
+            let write_res: AtlasResult<()> = (|| {
+                writer.delete_term(Term::from_field_text(this.schema.doc_id, &document.doc_id));
+                let tantivy_doc = to_tantivy_document(&this.schema, &document);
+                writer.add_document(tantivy_doc).map_err(|e| {
+                    AtlasError::Storage(format!("failed to add Tantivy document: {e}"))
+                })?;
+                writer.commit().map_err(|e| {
+                    AtlasError::Storage(format!("failed to commit Tantivy index: {e}"))
+                })?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = writer.rollback();
+                return Err(err);
+            }
             this.reader.reload().map_err(|e| {
                 AtlasError::Storage(format!("failed to reload Tantivy reader: {e}"))
             })?;
@@ -304,10 +336,17 @@ impl SearchEngine for TantivySearchEngine {
                 .writer
                 .lock()
                 .map_err(|_| AtlasError::Internal("Tantivy writer mutex poisoned".to_owned()))?;
-            writer.delete_term(Term::from_field_text(this.schema.doc_id, &doc_id));
-            writer.commit().map_err(|e| {
-                AtlasError::Storage(format!("failed to commit Tantivy delete: {e}"))
-            })?;
+            let write_res: AtlasResult<()> = (|| {
+                writer.delete_term(Term::from_field_text(this.schema.doc_id, &doc_id));
+                writer.commit().map_err(|e| {
+                    AtlasError::Storage(format!("failed to commit Tantivy delete: {e}"))
+                })?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = writer.rollback();
+                return Err(err);
+            }
             this.reader.reload().map_err(|e| {
                 AtlasError::Storage(format!("failed to reload Tantivy reader: {e}"))
             })?;
@@ -474,19 +513,26 @@ impl SearchEngine for TantivySearchEngine {
                 .writer
                 .lock()
                 .map_err(|_| AtlasError::Internal("Tantivy writer mutex poisoned".to_owned()))?;
-            writer.delete_all_documents().map_err(|e| {
-                AtlasError::Storage(format!("failed to clear Tantivy index for rebuild: {e}"))
-            })?;
             let count = docs.len() as u64;
-            for document in &docs {
-                let tantivy_doc = to_tantivy_document(&this.schema, document);
-                writer.add_document(tantivy_doc).map_err(|e| {
-                    AtlasError::Storage(format!("failed to add document during rebuild: {e}"))
+            let write_res: AtlasResult<()> = (|| {
+                writer.delete_all_documents().map_err(|e| {
+                    AtlasError::Storage(format!("failed to clear Tantivy index for rebuild: {e}"))
                 })?;
+                for document in &docs {
+                    let tantivy_doc = to_tantivy_document(&this.schema, document);
+                    writer.add_document(tantivy_doc).map_err(|e| {
+                        AtlasError::Storage(format!("failed to add document during rebuild: {e}"))
+                    })?;
+                }
+                writer.commit().map_err(|e| {
+                    AtlasError::Storage(format!("failed to commit index rebuild: {e}"))
+                })?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = writer.rollback();
+                return Err(err);
             }
-            writer
-                .commit()
-                .map_err(|e| AtlasError::Storage(format!("failed to commit index rebuild: {e}")))?;
             this.reader
                 .reload()
                 .map_err(|e| AtlasError::Storage(format!("failed to reload index reader: {e}")))?;
@@ -511,6 +557,37 @@ impl SearchIndexSink for TantivySearchEngine {
         } else {
             SearchTarget::FileName
         };
+
+        let mut tag_ids = Vec::new();
+        let mut collection_ids = Vec::new();
+        if let Some(storage) = &self.storage {
+            if let Ok(nodes) = storage.list_nodes(None).await {
+                let matching_nodes: Vec<_> = nodes
+                    .into_iter()
+                    .filter(|n| n.file_id == Some(file.id))
+                    .collect();
+                if !matching_nodes.is_empty() {
+                    let collections = storage.list_collections().await.unwrap_or_default();
+                    for node in &matching_nodes {
+                        if let Ok(tags) = storage.tags_for_node(node.id).await {
+                            tag_ids.extend(tags.into_iter().map(|t| t.id));
+                        }
+                        for col in &collections {
+                            if let Ok(col_nodes) = storage.list_collection_nodes(col.id).await {
+                                if col_nodes.contains(&node.id) {
+                                    collection_ids.push(col.id);
+                                }
+                            }
+                        }
+                    }
+                    tag_ids.sort();
+                    tag_ids.dedup();
+                    collection_ids.sort();
+                    collection_ids.dedup();
+                }
+            }
+        }
+
         let document = SearchDocument {
             doc_id: format!("file:{}", file.id),
             target,
@@ -520,8 +597,8 @@ impl SearchIndexSink for TantivySearchEngine {
             extension: file.extension.clone(),
             size_bytes: Some(file.size_bytes),
             modified_at: file.modified_at,
-            tag_ids: Vec::new(),
-            collection_ids: Vec::new(),
+            tag_ids,
+            collection_ids,
         };
         self.index_document(&document).await
     }
@@ -529,6 +606,26 @@ impl SearchIndexSink for TantivySearchEngine {
     async fn remove_file(&self, file_id: FileId) -> AtlasResult<()> {
         self.remove_document(&format!("file:{file_id}")).await
     }
+}
+
+fn clear_directory_contents(dir: &Path) -> AtlasResult<()> {
+    for entry in std::fs::read_dir(dir)
+        .map_err(|e| AtlasError::io("reading search index directory for recreation", e))?
+    {
+        let entry =
+            entry.map_err(|e| AtlasError::io("iterating search index directory entries", e))?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| AtlasError::io("inspecting stale search index entry", e))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            std::fs::remove_file(&path)
+                .map_err(|e| AtlasError::io("removing stale search index file", e))?;
+        } else {
+            std::fs::remove_dir_all(&path)
+                .map_err(|e| AtlasError::io("removing stale search index subdirectory", e))?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_document(doc: &SearchDocument) -> AtlasResult<()> {
@@ -795,12 +892,13 @@ fn build_ngram_field_query(
     field: tantivy::schema::Field,
     lower_term: &str,
 ) -> Option<Box<dyn Query>> {
-    let chars: Vec<char> = lower_term.chars().collect();
+    let chars: Vec<char> = lower_term.chars().take(MAX_NGRAM_QUERY_CHARS).collect();
     if chars.is_empty() {
         return None;
     }
     if chars.len() <= 3 {
-        let term = Term::from_field_text(field, lower_term);
+        let short: String = chars.iter().collect();
+        let term = Term::from_field_text(field, &short);
         return Some(Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)));
     }
 
@@ -837,16 +935,16 @@ fn matches_all_phrases(
 fn sort_candidates(candidates: &mut [ScoredCandidate], sort: SearchSort) {
     candidates.sort_by(|a, b| {
         let primary = match sort {
-            SearchSort::Relevance => b.hit.score.total_cmp(&a.hit.score),
+            SearchSort::Relevance => b.score.total_cmp(&a.score),
             SearchSort::ModifiedDesc => b.modified_at_secs.cmp(&a.modified_at_secs),
             SearchSort::ModifiedAsc => a.modified_at_secs.cmp(&b.modified_at_secs),
             SearchSort::SizeDesc => b.size_bytes.cmp(&a.size_bytes),
             SearchSort::SizeAsc => a.size_bytes.cmp(&b.size_bytes),
-            SearchSort::TitleAsc => a.hit.title.to_lowercase().cmp(&b.hit.title.to_lowercase()),
+            SearchSort::TitleAsc => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
         };
         primary
-            .then_with(|| a.hit.title.to_lowercase().cmp(&b.hit.title.to_lowercase()))
-            .then_with(|| a.hit.doc_id.cmp(&b.hit.doc_id))
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            .then_with(|| a.doc_id.cmp(&b.doc_id))
     });
 }
 

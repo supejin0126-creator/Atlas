@@ -317,4 +317,46 @@ mod tests {
             Some(ModuleHealth::Stopped)
         );
     }
+
+    #[tokio::test]
+    async fn open_or_create_recovers_cleanly_from_corrupt_meta_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index_dir = dir.path().join("corrupt_index");
+        std::fs::create_dir_all(&index_dir).expect("mkdir");
+        std::fs::write(index_dir.join("meta.json"), b"{not valid tantivy json")
+            .expect("write corrupt meta.json");
+
+        let engine = TantivySearchEngine::open_or_create(&index_dir, None)
+            .expect("must clear and recover from corrupt index");
+
+        let doc = SearchDocument {
+            doc_id: "recovered-1".to_owned(),
+            target: SearchTarget::Note,
+            title: "Recovered Note".to_owned(),
+            body: Some("Local-first search recovery works".to_owned()),
+            path: None,
+            extension: None,
+            size_bytes: None,
+            modified_at: None,
+            tag_ids: Vec::new(),
+            collection_ids: Vec::new(),
+        };
+        engine
+            .index_document(&doc)
+            .await
+            .expect("index after recovery");
+
+        let resp = engine
+            .search(&SearchQuery {
+                text: "recovery".to_owned(),
+                filter: SearchFilter::default(),
+                sort: SearchSort::Relevance,
+                limit: 10,
+                offset: 0,
+            })
+            .await
+            .expect("search after recovery");
+        assert_eq!(resp.total_hits, 1);
+        assert_eq!(resp.hits[0].doc_id, "recovered-1");
+    }
 }

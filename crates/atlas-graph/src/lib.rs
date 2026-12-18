@@ -10,6 +10,24 @@ use atlas_core::{
     ModuleId, NodeId,
 };
 
+pub mod auto_linker;
+pub mod layout;
+pub mod store;
+
+pub use auto_linker::{
+    extract_markdown_link_targets, extract_wiki_links, jaccard_similarity, AutoLinkConfig,
+    LocalAutoLinkEngine, UserLinkRule,
+};
+pub use layout::{
+    compute_layout_2d, select_visible_subgraph, ForceLayoutConfig, ViewportRect, VisibleSubgraph,
+    MAX_LAYOUT_ITERATIONS,
+};
+pub use store::{
+    auto_link_rule_to_slug, decode_provenance, edge_kind_to_slug, encode_provenance,
+    node_kind_to_slug, slug_to_auto_link_rule, slug_to_edge_kind, slug_to_node_kind,
+    validate_layout_snapshot, NodeFilter, SqliteGraphService, GRAPH_LAYOUT_SETTING_KEY,
+};
+
 /// Knowledge graph node types (spec.md 10.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

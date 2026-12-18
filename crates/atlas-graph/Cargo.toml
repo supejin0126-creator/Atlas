@@ -3,7 +3,7 @@ name = "atlas-graph"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "2D knowledge graph nodes, edges, auto/manual linking, and layout contracts for Atlas"
+description = "2D knowledge graph persistence, automatic/manual linking, and layout engine for Atlas"
 
 [lints]
 workspace = true
@@ -11,10 +11,13 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 atlas-core.workspace = true
+atlas-indexer.workspace = true
+atlas-storage.workspace = true
 chrono.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio.workspace = true

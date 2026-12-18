@@ -358,4 +358,146 @@ mod tests {
             Some(ModuleHealth::Stopped)
         );
     }
+
+    #[tokio::test]
+    async fn single_path_skips_network_dirs_symlinks_and_clears_stale_extracted_text() {
+        use std::sync::Arc;
+
+        use atlas_core::EventBus;
+        use atlas_storage::{ContentStore, MetadataStore, SqliteStorage, StorageBackend};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = SqliteStorage::open_in_memory().expect("sqlite");
+        storage.initialize().await.expect("init");
+
+        let policy = IndexingPolicy {
+            scope: IndexingScope::DesktopFullDisk,
+            excluded_paths: vec![],
+            follow_symlinks: false,
+            skip_network_drives: true,
+            max_file_size_bytes: 64,
+            max_concurrency: 2,
+        };
+
+        let controller = LocalIndexingController::new(
+            storage.clone(),
+            EventBus::new(16),
+            policy,
+            Arc::new(LocalFileDiscoverer::new().with_default_os_exclusions(false)),
+            Arc::new(LocalMetadataExtractor::new()),
+            Arc::new(ContentExtractorRegistry::with_defaults()),
+        )
+        .expect("controller");
+
+        // 1. Network paths and directories are skipped cleanly
+        assert_eq!(
+            controller
+                .index_single_path(Path::new(r"\\server\share\secret.txt"))
+                .await
+                .expect("network unc"),
+            IndexSingleOutcome::SkippedExcluded
+        );
+        assert_eq!(
+            controller
+                .index_single_path(Path::new("/mnt/smb/secret.txt"))
+                .await
+                .expect("network smb"),
+            IndexSingleOutcome::SkippedExcluded
+        );
+        assert_eq!(
+            controller
+                .index_single_path(dir.path())
+                .await
+                .expect("directory"),
+            IndexSingleOutcome::SkippedExcluded
+        );
+
+        // 2. Symlink is skipped when follow_symlinks == false (when OS allows creating symlinks)
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let outside_file = outside.path().join("outside.txt");
+        tokio::fs::write(&outside_file, b"outside secret")
+            .await
+            .expect("write outside");
+        let sym_path = dir.path().join("link.txt");
+        #[cfg(unix)]
+        let sym_res = std::os::unix::fs::symlink(&outside_file, &sym_path);
+        #[cfg(windows)]
+        let sym_res = std::os::windows::fs::symlink_file(&outside_file, &sym_path);
+        if sym_res.is_ok() {
+            assert_eq!(
+                controller
+                    .index_single_path(&sym_path)
+                    .await
+                    .expect("symlink"),
+                IndexSingleOutcome::SkippedExcluded
+            );
+            assert!(storage
+                .get_file_by_path(&sym_path)
+                .await
+                .expect("query")
+                .is_none());
+        }
+
+        // 3. Stale extracted_contents cleared when file grows past max_file_size_bytes or turns binary
+        let doc = dir.path().join("mutable.txt");
+        tokio::fs::write(&doc, b"hello atlas").await.expect("write");
+        let file_id = match controller
+            .index_single_path(&doc)
+            .await
+            .expect("index initial")
+        {
+            IndexSingleOutcome::Indexed(id) => id,
+            other => panic!("expected Indexed, got {other:?}"),
+        };
+        assert_eq!(
+            storage
+                .get_extracted_text(file_id)
+                .await
+                .expect("get text")
+                .as_deref(),
+            Some("hello atlas")
+        );
+
+        // Grow beyond max_file_size_bytes (64 bytes) -> metadata updates, stale text cleared
+        tokio::fs::write(&doc, vec![b'a'; 128])
+            .await
+            .expect("write oversized");
+        let outcome = controller
+            .index_single_path(&doc)
+            .await
+            .expect("reindex oversized");
+        assert_eq!(outcome, IndexSingleOutcome::Indexed(file_id));
+        assert!(storage
+            .get_extracted_text(file_id)
+            .await
+            .expect("get text after oversize")
+            .is_none());
+
+        // Restore small valid text, then overwrite with binary/NUL bytes -> stale text cleared again
+        tokio::fs::write(&doc, b"small valid text")
+            .await
+            .expect("write small");
+        controller
+            .index_single_path(&doc)
+            .await
+            .expect("reindex small");
+        assert!(storage
+            .get_extracted_text(file_id)
+            .await
+            .expect("get small")
+            .is_some());
+
+        tokio::fs::write(&doc, b"\x00\x01\x02\x03binary")
+            .await
+            .expect("write binary");
+        controller
+            .index_single_path(&doc)
+            .await
+            .expect("reindex binary");
+        assert!(storage
+            .get_extracted_text(file_id)
+            .await
+            .expect("get text after binary")
+            .is_none());
+    }
 }

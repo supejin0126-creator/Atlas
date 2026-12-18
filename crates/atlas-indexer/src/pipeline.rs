@@ -19,6 +19,7 @@ use atlas_storage::{
     ContentStore, FileRecord, IndexJobRecord, IndexJobStore, MetadataStore, SqliteStorage,
 };
 
+use crate::discovery::is_network_path;
 use crate::{
     ContentExtractor, FileDiscoverer, IndexJobStatus, IndexProgressSnapshot, IndexingController,
     IndexingPolicy, MetadataExtractor, PipelineStage, WatchEvent,
@@ -186,12 +187,40 @@ impl LocalIndexingController {
     /// Runs the full single-file pipeline (`Metadata -> Content -> Normalization -> Storage -> Sinks`)
     /// with incremental unchanged-file skipping and single-file error isolation.
     pub async fn index_single_path(&self, path: &Path) -> AtlasResult<IndexSingleOutcome> {
-        if self.policy.is_excluded(path) {
+        if self.policy.is_excluded(path)
+            || (self.policy.skip_network_drives && is_network_path(path))
+        {
             return Ok(IndexSingleOutcome::SkippedExcluded);
         }
 
-        // Check if file disappeared on disk.
         let path_buf = path.to_path_buf();
+        match tokio::fs::symlink_metadata(&path_buf).await {
+            Ok(sym_meta) => {
+                if sym_meta.file_type().is_symlink() && !self.policy.follow_symlinks {
+                    return Ok(IndexSingleOutcome::SkippedExcluded);
+                }
+                if sym_meta.is_dir() {
+                    return Ok(IndexSingleOutcome::SkippedExcluded);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(existing) = self.storage.get_file_by_path(&path_buf).await? {
+                    self.mark_missing_and_notify(existing.id).await?;
+                    return Ok(IndexSingleOutcome::MarkedMissing(existing.id));
+                }
+                return Ok(IndexSingleOutcome::SkippedExcluded);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(AtlasError::PermissionDenied(
+                    "permission denied inspecting file for indexing".to_owned(),
+                ));
+            }
+            Err(err) => {
+                return Err(AtlasError::io("inspecting file symlink metadata", err));
+            }
+        }
+
+        // Extract filesystem metadata (handling race if file disappeared since symlink_metadata).
         let meta_res = self.metadata_extractor.extract_metadata(&path_buf).await;
         let extracted_meta = match meta_res {
             Ok(meta) => meta,
@@ -262,6 +291,11 @@ impl LocalIndexingController {
                     }
                 }
             }
+        }
+
+        if existing.is_some() && extracted_text.is_none() {
+            // Clear stale extracted text if an updated file now exceeds size limits or became binary.
+            self.storage.delete_extracted_text(file_id).await?;
         }
 
         // Notify downstream sinks with failure isolation so a sink error does not lose metadata.
@@ -455,7 +489,8 @@ impl IndexingController for LocalIndexingController {
             );
         }
 
-        self.storage
+        if let Err(err) = self
+            .storage
             .upsert_index_job(&IndexJobRecord {
                 id: job_id,
                 root_path: primary_root,
@@ -465,7 +500,13 @@ impl IndexingController for LocalIndexingController {
                 started_at,
                 finished_at: None,
             })
-            .await?;
+            .await
+        {
+            if let Ok(mut guard) = self.jobs.write() {
+                guard.remove(&job_id);
+            }
+            return Err(err);
+        }
 
         let controller = self.clone();
         let mut handles = self.handles.lock().await;
@@ -592,9 +633,19 @@ impl IndexingController for LocalIndexingController {
                 worker_handles.push(jh);
             }
 
-            // Wait for in-flight file tasks to wind down cleanly.
+            // Wait for in-flight file tasks to wind down cleanly, isolating any worker panics.
             for jh in worker_handles {
-                let _ = jh.await;
+                if let Err(join_err) = jh.await {
+                    tracing::error!(
+                        job_id = %job_id,
+                        error = %join_err,
+                        "isolated panic in indexing worker task"
+                    );
+                    controller.update_job_snapshot(job_id, |s| {
+                        s.processed += 1;
+                        s.failed += 1;
+                    });
+                }
             }
 
             let final_status = if was_cancelled || cancel.is_cancelled() {
@@ -725,19 +776,30 @@ impl IndexingController for LocalIndexingController {
         let mut stored_paths: HashSet<PathBuf> = HashSet::with_capacity(stored_files.len());
 
         for file in stored_files {
-            let exists = tokio::fs::try_exists(&file.path).await.unwrap_or(false);
-            if !exists {
-                self.mark_missing_and_notify(file.id).await?;
-                self.events.publish(
-                    ModuleId::Indexer,
-                    AtlasEvent::FileChanged {
-                        file_id: file.id,
-                        change: FileChangeKind::Deleted,
-                    },
-                );
-                reconciled += 1;
-            } else {
-                stored_paths.insert(file.path);
+            match tokio::fs::try_exists(&file.path).await {
+                Ok(false) => {
+                    self.mark_missing_and_notify(file.id).await?;
+                    self.events.publish(
+                        ModuleId::Indexer,
+                        AtlasEvent::FileChanged {
+                            file_id: file.id,
+                            change: FileChangeKind::Deleted,
+                        },
+                    );
+                    reconciled += 1;
+                }
+                Ok(true) => {
+                    stored_paths.insert(file.path);
+                }
+                Err(err) => {
+                    // Do not treat transient/permission errors as file deletion.
+                    tracing::warn!(
+                        file_id = %file.id,
+                        error = %err,
+                        "could not verify file existence during verify_index_state; skipping"
+                    );
+                    stored_paths.insert(file.path);
+                }
             }
         }
 

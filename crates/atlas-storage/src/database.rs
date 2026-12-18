@@ -381,20 +381,18 @@ impl SqliteStorage {
             .lock()
             .map_err(|_| AtlasError::Storage("SQLite connection mutex poisoned".to_owned()))?;
 
-        // 2. Checkpoint and snapshot current DB into a self-contained rollback file.
+        // 2. Checkpoint and try to snapshot current DB via VACUUM INTO.
+        // If the active DB is corrupted, VACUUM INTO may fail; fall back to raw file copy
+        // after closing handles so recovery is never blocked (spec.md 6.3/17.2).
         let _ = guard.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
             row.get::<_, i64>(0)
         });
         let rollback_str = rollback_path.to_str().ok_or_else(|| {
             AtlasError::Validation("rollback path must be valid UTF-8".to_owned())
         })?;
-        guard
+        let vacuum_snapshot_ok = guard
             .execute("VACUUM INTO ?1", params![rollback_str])
-            .map_err(|e| {
-                AtlasError::Storage(format!(
-                    "failed to create pre-restore rollback snapshot: {e}"
-                ))
-            })?;
+            .is_ok();
 
         // 3. Copy verified source into same-directory staging file before closing handles.
         if let Err(err) = std::fs::copy(source, &staging_path) {
@@ -412,6 +410,15 @@ impl SqliteStorage {
         })?;
         let old_conn = std::mem::replace(&mut *guard, sentinel);
         drop(old_conn);
+
+        if !vacuum_snapshot_ok && db_path.exists() {
+            if let Err(copy_err) = std::fs::copy(db_path, &rollback_path) {
+                tracing::warn!(
+                    error = %copy_err,
+                    "raw rollback copy failed while recovering corrupt database"
+                );
+            }
+        }
 
         // 5. Perform file replacement, reopen with safety pragmas, migrate, and integrity-check.
         let restore_attempt = (|| -> AtlasResult<Connection> {

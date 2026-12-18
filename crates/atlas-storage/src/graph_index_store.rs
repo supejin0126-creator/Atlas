@@ -540,8 +540,9 @@ impl MetadataStore for SqliteStorage {
         let added_at = format_timestamp(&Utc::now());
         self.with_connection_async(move |conn| {
             conn.execute(
-                "INSERT OR IGNORE INTO collection_items (collection_id, node_id, added_at)
-                 VALUES (?1, ?2, ?3)",
+                "INSERT INTO collection_items (collection_id, node_id, added_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(collection_id, node_id) DO NOTHING",
                 params![col_str, node_str, added_at],
             )
             .map_err(|e| map_sqlite_err("add_collection_item", e))?;
@@ -963,8 +964,9 @@ impl GraphStore for SqliteStorage {
         let tagged_at = format_timestamp(&Utc::now());
         self.with_connection_async(move |conn| {
             conn.execute(
-                "INSERT OR IGNORE INTO node_tags (node_id, tag_id, tagged_at)
-                 VALUES (?1, ?2, ?3)",
+                "INSERT INTO node_tags (node_id, tag_id, tagged_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(node_id, tag_id) DO NOTHING",
                 params![node_str, tag_str, tagged_at],
             )
             .map_err(|e| map_sqlite_err("attach_tag", e))?;

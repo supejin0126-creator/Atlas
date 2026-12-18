@@ -174,4 +174,104 @@ mod tests {
             LATEST_SCHEMA_VERSION
         );
     }
+
+    #[tokio::test]
+    async fn join_table_inserts_enforce_foreign_keys_and_are_idempotent() {
+        use atlas_core::{AtlasError, CollectionId, NodeId, TagId};
+
+        let storage = SqliteStorage::open_in_memory().expect("in memory");
+        storage.initialize().await.expect("init");
+
+        let missing_collection = CollectionId::new();
+        let missing_node = NodeId::new();
+        let missing_tag = TagId::new();
+
+        // Missing parent FKs MUST fail instead of being silently ignored
+        assert!(matches!(
+            storage
+                .add_collection_item(missing_collection, missing_node)
+                .await,
+            Err(AtlasError::Storage(_))
+        ));
+        assert!(matches!(
+            storage.attach_tag(missing_node, missing_tag).await,
+            Err(AtlasError::Storage(_))
+        ));
+
+        // Valid parents succeed and duplicate inserts remain idempotent
+        let now = Utc::now();
+        let collection = CollectionRecord {
+            id: CollectionId::new(),
+            name: "Reading".to_owned(),
+            description: None,
+            created_at: now,
+        };
+        let node = NodeRecord {
+            id: NodeId::new(),
+            kind: "note".to_owned(),
+            title: "Rust Ownership".to_owned(),
+            file_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let tag = TagRecord {
+            id: TagId::new(),
+            name: "rust".to_owned(),
+            color: None,
+            created_at: now,
+        };
+
+        storage
+            .upsert_collection(&collection)
+            .await
+            .expect("upsert collection");
+        storage.upsert_node(&node).await.expect("upsert node");
+        storage.upsert_tag(&tag).await.expect("upsert tag");
+
+        // Partially valid FK still fails
+        assert!(matches!(
+            storage
+                .add_collection_item(collection.id, missing_node)
+                .await,
+            Err(AtlasError::Storage(_))
+        ));
+        assert!(matches!(
+            storage.attach_tag(node.id, missing_tag).await,
+            Err(AtlasError::Storage(_))
+        ));
+
+        // Duplicate valid joins succeed idempotently
+        storage
+            .add_collection_item(collection.id, node.id)
+            .await
+            .expect("first add collection item");
+        storage
+            .add_collection_item(collection.id, node.id)
+            .await
+            .expect("duplicate add collection item");
+        assert_eq!(
+            storage
+                .list_collection_nodes(collection.id)
+                .await
+                .expect("list collection nodes"),
+            vec![node.id]
+        );
+
+        storage
+            .attach_tag(node.id, tag.id)
+            .await
+            .expect("first attach tag");
+        storage
+            .attach_tag(node.id, tag.id)
+            .await
+            .expect("duplicate attach tag");
+        assert_eq!(
+            storage
+                .tags_for_node(node.id)
+                .await
+                .expect("tags for node")
+                .len(),
+            1
+        );
+    }
 }

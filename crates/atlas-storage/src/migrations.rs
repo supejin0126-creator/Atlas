@@ -8,6 +8,8 @@ use rusqlite::{params, Connection, TransactionBehavior};
 
 use atlas_core::{AtlasError, AtlasResult};
 
+use crate::codec::format_timestamp;
+
 /// Phase 0 bootstrap schema version.
 pub const PHASE0_SCHEMA_VERSION: u32 = 0;
 
@@ -216,7 +218,7 @@ pub fn run_migrations(conn: &mut Connection) -> AtlasResult<u32> {
             ))
         })?;
 
-        let now = Utc::now().to_rfc3339();
+        let now = format_timestamp(&Utc::now());
         tx.execute(
             "INSERT OR IGNORE INTO atlas_schema_migrations (version, name, applied_at)
              VALUES (?1, ?2, ?3)",
@@ -266,7 +268,7 @@ pub fn run_migrations(conn: &mut Connection) -> AtlasResult<u32> {
             ))
         })?;
 
-        let now = Utc::now().to_rfc3339();
+        let now = format_timestamp(&Utc::now());
         tx.execute(
             "INSERT INTO atlas_schema_migrations (version, name, applied_at)
              VALUES (?1, ?2, ?3)",

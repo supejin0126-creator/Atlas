@@ -189,12 +189,36 @@ pub fn sanitize_relative_path(base: &Path, relative: &Path) -> AtlasResult<PathB
     Ok(base.join(safe_rel))
 }
 
+/// Strips Windows `\\?\` verbatim disk/UNC prefixes when safe so canonicalized
+/// paths remain consistent with standard paths across repeated boundary checks.
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                let bytes = rest.as_bytes();
+                if bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && bytes[2] == b'\\'
+                {
+                    return PathBuf::from(rest);
+                }
+            }
+        }
+    }
+    path
+}
+
 /// Verifies that `candidate` stays within `root`, checking canonicalized filesystem paths
 /// when both `root` and an existing ancestor of `candidate` exist (defending against symlink escapes).
 pub fn validate_within_root(root: &Path, candidate: &Path) -> AtlasResult<PathBuf> {
-    let norm_root = normalize_lexical(root)?;
+    let norm_root = strip_windows_verbatim(normalize_lexical(root)?);
     let joined = if candidate.is_absolute() {
-        normalize_lexical(candidate)?
+        strip_windows_verbatim(normalize_lexical(candidate)?)
     } else {
         sanitize_relative_path(&norm_root, candidate)?
     };
@@ -207,8 +231,10 @@ pub fn validate_within_root(root: &Path, candidate: &Path) -> AtlasResult<PathBu
 
     match std::fs::symlink_metadata(&norm_root) {
         Ok(_) => {
-            let canon_root = std::fs::canonicalize(&norm_root)
-                .map_err(|e| AtlasError::io("canonicalizing root directory", e))?;
+            let canon_root = strip_windows_verbatim(
+                std::fs::canonicalize(&norm_root)
+                    .map_err(|e| AtlasError::io("canonicalizing root directory", e))?,
+            );
 
             // Walk up to the deepest existing filesystem entry (including dangling symlinks
             // via `symlink_metadata`, continuing only on NotFound and propagating other errors)
@@ -237,7 +263,7 @@ pub fn validate_within_root(root: &Path, candidate: &Path) -> AtlasResult<PathBu
 
             if let Some(meta) = existing_meta {
                 let mut resolved = match std::fs::canonicalize(existing) {
-                    Ok(path) => path,
+                    Ok(path) => strip_windows_verbatim(path),
                     Err(_) if meta.file_type().is_symlink() => {
                         return Err(AtlasError::PathViolation(
                             "candidate path traverses a dangling symlink".to_owned(),

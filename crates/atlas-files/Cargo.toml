@@ -3,7 +3,7 @@ name = "atlas-files"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Local file manager, Explorer, Dual Panel, and safe file operations contracts for Atlas"
+description = "Local file manager, Explorer, Dual Panel, preview, favorites, and safe file operations for Atlas"
 
 [lints]
 workspace = true
@@ -13,8 +13,12 @@ async-trait.workspace = true
 atlas-core.workspace = true
 chrono.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio.workspace = true

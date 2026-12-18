@@ -16,6 +16,21 @@ use atlas_core::{
     ModuleHealth, ModuleId, PlatformKind, UiLayoutMode,
 };
 
+pub mod dual_panel;
+pub mod explorer;
+pub mod favorites;
+pub mod operations;
+pub mod preview;
+
+pub use dual_panel::{DualPanelState, PanelSnapshot, PanelTab};
+pub use explorer::{BreadcrumbItem, FolderTreeNode, LocalFileExplorer, MAX_FOLDER_TREE_DEPTH};
+pub use favorites::{FavoritesStore, InMemoryFavoritesStore, JsonFileFavoritesStore};
+pub use operations::{
+    BatchProgressCallback, LocalFileService, TrashEntry, DELETE_CONSENT_ACTION,
+    EMPTY_TRASH_CONSENT_ACTION,
+};
+pub use preview::{FilePreview, FilePreviewer, PreviewKind, PreviewMetadata, SafeFilePreviewer};
+
 /// Active file-browser presentation mode (spec.md 7.2 & 13.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

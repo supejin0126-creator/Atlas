@@ -466,7 +466,23 @@ impl FileOperations for LocalFileService {
             if resolved_src == target {
                 return Ok(target);
             }
-            if fs::symlink_metadata(&target).is_ok() {
+            let is_windows_case_only_rename = {
+                #[cfg(windows)]
+                {
+                    resolved_src.parent() == target.parent()
+                        && resolved_src
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                            == target
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            };
+            if !is_windows_case_only_rename && fs::symlink_metadata(&target).is_ok() {
                 return Err(AtlasError::AlreadyExists {
                     entity: "File".to_owned(),
                     id: new_name,
@@ -719,12 +735,7 @@ fn copy_entry_sync(
         }
     }
 
-    let displaced =
-        if conflict == ConflictPolicy::Overwrite && fs::symlink_metadata(&target).is_ok() {
-            Some(displace_existing_target(&target)?)
-        } else {
-            None
-        };
+    let displaced = prepare_overwrite_displace(&target, &src_meta, conflict)?;
 
     let op_result = if src_meta.is_dir() {
         copy_dir_recursive_sync(source, &target)
@@ -805,12 +816,7 @@ fn move_entry_sync(
         }
     }
 
-    let displaced =
-        if conflict == ConflictPolicy::Overwrite && fs::symlink_metadata(&target).is_ok() {
-            Some(displace_existing_target(&target)?)
-        } else {
-            None
-        };
+    let displaced = prepare_overwrite_displace(&target, &src_meta, conflict)?;
 
     // Try fast atomic rename first; fall back to copy + remove on cross-device moves.
     let op_result: AtlasResult<()> = match fs::rename(source, &target) {
@@ -849,6 +855,25 @@ fn move_entry_sync(
             Err(err)
         }
     }
+}
+
+fn prepare_overwrite_displace(
+    target: &Path,
+    src_meta: &fs::Metadata,
+    conflict: ConflictPolicy,
+) -> AtlasResult<Option<PathBuf>> {
+    if conflict != ConflictPolicy::Overwrite {
+        return Ok(None);
+    }
+    let Ok(existing_meta) = fs::symlink_metadata(target) else {
+        return Ok(None);
+    };
+    if existing_meta.is_dir() != src_meta.is_dir() {
+        return Err(AtlasError::Validation(
+            "cannot overwrite a directory with a file or a file with a directory".to_owned(),
+        ));
+    }
+    Ok(Some(displace_existing_target(target)?))
 }
 
 fn displace_existing_target(target: &Path) -> AtlasResult<PathBuf> {

@@ -143,6 +143,10 @@ pub fn normalize_lexical(path: &Path) -> AtlasResult<PathBuf> {
         }
     }
 
+    if !path.as_os_str().is_empty() && normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+
     Ok(normalized)
 }
 
@@ -216,7 +220,17 @@ fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
 /// Verifies that `candidate` stays within `root`, checking canonicalized filesystem paths
 /// when both `root` and an existing ancestor of `candidate` exist (defending against symlink escapes).
 pub fn validate_within_root(root: &Path, candidate: &Path) -> AtlasResult<PathBuf> {
+    if root.as_os_str().is_empty() {
+        return Err(AtlasError::PathViolation(
+            "root directory path must not be empty".to_owned(),
+        ));
+    }
     let norm_root = strip_windows_verbatim(normalize_lexical(root)?);
+    if norm_root.as_os_str().is_empty() {
+        return Err(AtlasError::PathViolation(
+            "normalized root directory path must not be empty".to_owned(),
+        ));
+    }
     let joined = if candidate.is_absolute() {
         strip_windows_verbatim(normalize_lexical(candidate)?)
     } else {

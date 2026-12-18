@@ -451,9 +451,31 @@ mod tests {
         assert!(init_logging(&LogConfig::default()).is_ok());
         assert!(init_logging(&LogConfig::default()).is_ok());
 
-        // Real filesystem root boundary verification (including symlink escape & dangling symlink)
+        // Real filesystem root boundary verification (including empty/`.` root & symlink escape)
+        assert_eq!(
+            normalize_lexical(Path::new(".")).expect("normalize dot"),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("./a/..")).expect("normalize dot collapse"),
+            PathBuf::from(".")
+        );
+
         let root_dir = tempfile::tempdir().expect("root tempdir");
         let outside_dir = tempfile::tempdir().expect("outside tempdir");
+        assert!(matches!(
+            validate_within_root(Path::new(""), outside_dir.path()),
+            Err(AtlasError::PathViolation(_))
+        ));
+        assert!(matches!(
+            validate_within_root(Path::new("."), outside_dir.path()),
+            Err(AtlasError::PathViolation(_))
+        ));
+        assert!(matches!(
+            validate_within_root(Path::new("."), Path::new("/etc/passwd")),
+            Err(AtlasError::PathViolation(_))
+        ));
+
         let nested_file = root_dir.path().join("docs").join("note.md");
         assert!(validate_within_root(root_dir.path(), &nested_file).is_ok());
         assert!(validate_within_root(root_dir.path(), Path::new("docs/note.md")).is_ok());

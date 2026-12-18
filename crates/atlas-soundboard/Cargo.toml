@@ -3,7 +3,7 @@ name = "atlas-soundboard"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Local audio library, custom MP3 import, and playback control contracts for Atlas"
+description = "Local audio library, custom MP3 import/validation, backup, and cross-platform playback control for Atlas"
 
 [lints]
 workspace = true
@@ -11,10 +11,13 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 atlas-core.workspace = true
+atlas-storage.workspace = true
 chrono.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio.workspace = true

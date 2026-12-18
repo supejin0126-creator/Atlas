@@ -12,6 +12,23 @@ use atlas_core::{
     ModuleId, SoundId,
 };
 
+pub mod backup;
+pub mod library;
+pub mod mp3_probe;
+pub mod player;
+
+pub use backup::{
+    export_library_manifest, import_library_manifest, load_library_manifest, SoundboardManifest,
+    SoundboardRestoreReport, SOUNDBOARD_MANIFEST_VERSION,
+};
+pub use library::{
+    SoundMetadataUpdate, SqliteSoundLibrary, DEFAULT_MAX_SOUND_BYTES, DELETE_SOUND_CONSENT_ACTION,
+};
+pub use mp3_probe::{
+    minimal_silent_mp3_bytes, probe_mp3, probe_mp3_sync, Mp3ProbeInfo, MAX_MP3_FILE_BYTES,
+};
+pub use player::{ActiveVoiceSnapshot, AudioOutputBackend, HeadlessAudioBackend, SoundboardPlayer};
+
 /// Supported audio container formats in Atlas v0.1.0 (spec.md 11.1 & 11.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

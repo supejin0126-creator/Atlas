@@ -355,7 +355,8 @@ impl VocabularyCsvCodec for SqliteVocabularyLibrary {
         let (entries, mut invalid_rows) = parse_vocabulary_csv(deck_id, &raw)?;
         let mut report = self.add_words_batch(deck_id, &entries).await?;
 
-        invalid_rows.extend(report.invalid_rows);
+        // `parse_vocabulary_csv` already validates every entry and records 1-based CSV line
+        // numbers in `invalid_rows`; avoid mixing slice indices from `add_words_batch`.
         invalid_rows.sort_unstable();
         invalid_rows.dedup();
         report.invalid_rows = invalid_rows;
@@ -484,7 +485,12 @@ pub async fn import_vocabulary_backup(
                 "backup manifest contains deck with empty name".to_owned(),
             ));
         }
-        valid_deck_ids.insert(deck.id);
+        if !valid_deck_ids.insert(deck.id) {
+            return Err(AtlasError::Validation(format!(
+                "backup manifest contains duplicate deck_id {}",
+                deck.id
+            )));
+        }
     }
     for entry in &manifest.entries {
         entry.validate()?;
@@ -498,11 +504,13 @@ pub async fn import_vocabulary_backup(
 
     let mut decks_imported = 0_usize;
     let mut decks_skipped = 0_usize;
+    let mut skipped_deck_ids = HashSet::new();
 
     for deck in &manifest.decks {
         let already_exists = library.get_deck(deck.id).await?.is_some();
         if already_exists && !overwrite_decks {
             decks_skipped += 1;
+            skipped_deck_ids.insert(deck.id);
             continue;
         }
         library
@@ -522,6 +530,9 @@ pub async fn import_vocabulary_backup(
     let mut invalid_rows = Vec::new();
 
     for deck in &manifest.decks {
+        if skipped_deck_ids.contains(&deck.id) {
+            continue;
+        }
         let deck_entries: Vec<VocabularyEntry> = manifest
             .entries
             .iter()
@@ -590,9 +601,10 @@ async fn atomic_write_text(destination: &Path, content: &str, overwrite: bool) -
     let tmp_path = destination.with_extension(format!("atlas.{token}.tmp"));
     let bak_path = destination.with_extension(format!("atlas.{token}.bak"));
 
-    tokio::fs::write(&tmp_path, content)
-        .await
-        .map_err(|e| AtlasError::io("writing temporary file", e))?;
+    if let Err(e) = tokio::fs::write(&tmp_path, content).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(AtlasError::io("writing temporary file", e));
+    }
 
     if let Err(first_err) = tokio::fs::rename(&tmp_path, destination).await {
         if !exists {

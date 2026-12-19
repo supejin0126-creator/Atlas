@@ -102,6 +102,7 @@ pub struct LocalLearningEngine {
     storage: SqliteStorage,
     srs: Arc<dyn SpacedRepetitionEngine>,
     events: Option<EventBus>,
+    write_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl fmt::Debug for LocalLearningEngine {
@@ -120,6 +121,7 @@ impl LocalLearningEngine {
             storage,
             srs: Arc::new(SimpleSrsEngine::new()),
             events: None,
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -155,31 +157,37 @@ impl LocalLearningEngine {
         is_correct: bool,
         now: DateTime<Utc>,
     ) -> AtlasResult<SrsSchedule> {
-        if self.storage.get_vocabulary(vocabulary_id).await?.is_none() {
-            return Err(AtlasError::NotFound {
-                entity: "Vocabulary".to_owned(),
-                id: vocabulary_id.to_string(),
-            });
-        }
+        let next = {
+            let _guard = self.write_lock.lock().await;
 
-        let current = match self.storage.get_learning_schedule(vocabulary_id).await? {
-            Some(rec) => record_to_schedule(rec)?,
-            None => SimpleSrsEngine::initial_schedule(vocabulary_id, now),
+            if self.storage.get_vocabulary(vocabulary_id).await?.is_none() {
+                return Err(AtlasError::NotFound {
+                    entity: "Vocabulary".to_owned(),
+                    id: vocabulary_id.to_string(),
+                });
+            }
+
+            let current = match self.storage.get_learning_schedule(vocabulary_id).await? {
+                Some(rec) => record_to_schedule(rec)?,
+                None => SimpleSrsEngine::initial_schedule(vocabulary_id, now),
+            };
+            let next = self.srs.compute_next(&current, is_correct, now);
+
+            let record = LearningRecord {
+                id: LearningRecordId::new(),
+                vocabulary_id,
+                mode: study_mode_to_storage_slug(mode).to_owned(),
+                is_correct,
+                reviewed_at: now,
+            };
+            let schedule_rec = schedule_to_record(&next, now);
+
+            self.storage
+                .record_review_with_schedule(&record, &schedule_rec)
+                .await?;
+
+            next
         };
-        let next = self.srs.compute_next(&current, is_correct, now);
-
-        let record = LearningRecord {
-            id: LearningRecordId::new(),
-            vocabulary_id,
-            mode: study_mode_to_storage_slug(mode).to_owned(),
-            is_correct,
-            reviewed_at: now,
-        };
-        let schedule_rec = schedule_to_record(&next, now);
-
-        self.storage
-            .record_review_with_schedule(&record, &schedule_rec)
-            .await?;
 
         if let Some(bus) = &self.events {
             bus.publish(
@@ -522,5 +530,97 @@ fn deterministic_shuffle<T>(slice: &mut [T], mut state: u64) {
         z ^= z >> 31;
         let j = (z as usize) % (i + 1);
         slice.swap(i, j);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use atlas_storage::StorageBackend;
+
+    use super::*;
+    use crate::{SqliteVocabularyLibrary, VocabularyLibrary};
+
+    #[tokio::test]
+    async fn concurrent_reviews_do_not_lose_streak_or_wrong_count_updates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = SqliteStorage::open(dir.path().join("vocab.db")).expect("open");
+        storage.initialize().await.expect("init");
+        let library = SqliteVocabularyLibrary::new(storage.clone());
+        let engine = LocalLearningEngine::new(storage.clone());
+
+        let deck = library
+            .create_deck("Concurrent".to_owned(), None)
+            .await
+            .expect("deck");
+        let word_id = VocabularyId::new();
+        library
+            .add_word(&VocabularyEntry {
+                id: word_id,
+                deck_id: deck.id,
+                word: "concurrent".to_owned(),
+                meaning: "동시의".to_owned(),
+                pronunciation: None,
+                example: None,
+                part_of_speech: None,
+                memo: None,
+                difficulty: None,
+                created_at: Utc::now(),
+            })
+            .await
+            .expect("add_word");
+
+        let base_time = Utc::now();
+
+        // Fire 16 parallel correct reviews and assert exact streak == 16.
+        let mut handles = Vec::new();
+        for i in 0..16_u32 {
+            let eng = engine.clone();
+            let t = base_time + Duration::seconds(i64::from(i));
+            handles.push(tokio::spawn(async move {
+                eng.record_outcome_at(word_id, StudyMode::Flashcard, true, t)
+                    .await
+            }));
+        }
+        for h in handles {
+            h.await.expect("join").expect("record correct");
+        }
+
+        let sched_after_correct = engine
+            .get_schedule(word_id)
+            .await
+            .expect("get_schedule")
+            .expect("schedule exists");
+        assert_eq!(sched_after_correct.streak, 16);
+        assert_eq!(sched_after_correct.wrong_count, 0);
+        assert_eq!(sched_after_correct.status, LearningStatus::Mastered);
+
+        // Fire 10 parallel incorrect reviews and assert exact wrong_count == 10, streak == 0.
+        let mut wrong_handles = Vec::new();
+        for i in 0..10_u32 {
+            let eng = engine.clone();
+            let t = base_time + Duration::seconds(100 + i64::from(i));
+            wrong_handles.push(tokio::spawn(async move {
+                eng.record_outcome_at(word_id, StudyMode::WrongAnswerReview, false, t)
+                    .await
+            }));
+        }
+        for h in wrong_handles {
+            h.await.expect("join").expect("record wrong");
+        }
+
+        let sched_after_wrong = engine
+            .get_schedule(word_id)
+            .await
+            .expect("get_schedule")
+            .expect("schedule exists");
+        assert_eq!(sched_after_wrong.streak, 0);
+        assert_eq!(sched_after_wrong.wrong_count, 10);
+        assert_eq!(sched_after_wrong.status, LearningStatus::Learning);
+
+        let records = storage
+            .list_learning_records(word_id)
+            .await
+            .expect("list records");
+        assert_eq!(records.len(), 26);
     }
 }

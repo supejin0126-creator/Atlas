@@ -406,4 +406,54 @@ async fn csv_export_reimport_json_backup_restore_and_offline_pronunciation() {
     assert_eq!(restore_report.decks_imported, 2);
     assert_eq!(restore_report.words_imported, 4);
     assert_eq!(lib2.list_decks().await.expect("decks restored").len(), 2);
+
+    // Verify `overwrite_decks = false` leaves an existing deck completely untouched
+    // (does not merge new backup words into it) while still importing a new deck.
+    lib1.add_word(&make_entry(
+        deck.id,
+        "extra_word_in_backup",
+        "추가 단어",
+        Some(DifficultyLevel::Easy),
+    ))
+    .await
+    .expect("add extra word to lib1");
+    let brand_new_deck = lib1
+        .create_deck("Brand New Deck".to_owned(), None)
+        .await
+        .expect("create brand new deck");
+    lib1.add_word(&make_entry(
+        brand_new_deck.id,
+        "novel",
+        "새로운",
+        Some(DifficultyLevel::Easy),
+    ))
+    .await
+    .expect("add novel");
+
+    let backup_v2 = dir.path().join("backups").join("vocab_backup_v2.json");
+    export_vocabulary_backup(&lib1, &backup_v2, false)
+        .await
+        .expect("export backup v2");
+
+    let partial_restore = import_vocabulary_backup(&lib2, &backup_v2, false)
+        .await
+        .expect("restore v2 without overwrite");
+    assert_eq!(partial_restore.decks_skipped, 2);
+    assert_eq!(partial_restore.decks_imported, 1);
+    assert_eq!(partial_restore.words_imported, 1);
+    // Existing deck in lib2 still has only its original 2 words (not 3)
+    assert_eq!(
+        lib2.list_words(deck.id)
+            .await
+            .expect("deck untouched")
+            .len(),
+        2
+    );
+    assert_eq!(
+        lib2.list_words(brand_new_deck.id)
+            .await
+            .expect("new deck imported")
+            .len(),
+        1
+    );
 }

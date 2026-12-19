@@ -68,7 +68,14 @@ impl LocalPronunciationService {
             .await
             .map_err(|e| AtlasError::Internal(format!("asset path check failed: {e}")))??;
 
-            if tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
+            let exists =
+                tokio::fs::try_exists(&candidate)
+                    .await
+                    .map_err(|source| AtlasError::Io {
+                        context: "check local pronunciation asset".to_owned(),
+                        source,
+                    })?;
+            if exists {
                 return Ok(Some(candidate));
             }
         }
@@ -129,6 +136,7 @@ fn sanitize_word_stem(word: &str) -> AtlasResult<String> {
     }
     if trimmed.contains('/')
         || trimmed.contains('\\')
+        || trimmed.contains(':')
         || trimmed.contains('\0')
         || trimmed.contains("..")
     {
@@ -137,4 +145,17 @@ fn sanitize_word_stem(word: &str) -> AtlasResult<String> {
         ));
     }
     Ok(trimmed.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_word_stem_rejects_colon_and_traversal() {
+        assert!(sanitize_word_stem("C:foo").is_err());
+        assert!(sanitize_word_stem("word:ads").is_err());
+        assert!(sanitize_word_stem("../escape").is_err());
+        assert_eq!(sanitize_word_stem("  Apple ").unwrap(), "apple");
+    }
 }

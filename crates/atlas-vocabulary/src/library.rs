@@ -1,6 +1,7 @@
 //! SQLite-backed vocabulary deck and word management (spec.md 12.2, 12.3, 12.4, 12.9).
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -23,13 +24,17 @@ pub const DELETE_WORD_CONSENT_ACTION: &str = "delete_vocabulary_word";
 #[derive(Debug, Clone)]
 pub struct SqliteVocabularyLibrary {
     storage: SqliteStorage,
+    write_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SqliteVocabularyLibrary {
     /// Creates a new vocabulary library backed by `storage`.
     #[must_use]
-    pub const fn new(storage: SqliteStorage) -> Self {
-        Self { storage }
+    pub fn new(storage: SqliteStorage) -> Self {
+        Self {
+            storage,
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
     }
 
     /// Returns a reference to the underlying [`SqliteStorage`].
@@ -105,13 +110,17 @@ impl SqliteVocabularyLibrary {
     /// Updates an existing vocabulary entry after validating required fields.
     pub async fn update_word(&self, entry: &VocabularyEntry) -> AtlasResult<()> {
         entry.validate()?;
+        let _guard = self.write_lock.lock().await;
         if self.storage.get_vocabulary(entry.id).await?.is_none() {
             return Err(AtlasError::NotFound {
                 entity: "Vocabulary".to_owned(),
                 id: entry.id.to_string(),
             });
         }
-        let rec = entry_to_record(entry);
+        let mut normalized = entry.clone();
+        normalized.word = entry.word.trim().to_owned();
+        normalized.meaning = entry.meaning.trim().to_owned();
+        let rec = entry_to_record(&normalized);
         self.storage.upsert_vocabulary(&rec).await
     }
 
@@ -122,6 +131,7 @@ impl SqliteVocabularyLibrary {
         deck_id: VocabularyDeckId,
         entries: &[VocabularyEntry],
     ) -> AtlasResult<VocabularyImportReport> {
+        let _guard = self.write_lock.lock().await;
         if self.storage.get_deck(deck_id).await?.is_none() {
             return Err(AtlasError::NotFound {
                 entity: "VocabularyDeck".to_owned(),
@@ -241,6 +251,7 @@ impl VocabularyLibrary for SqliteVocabularyLibrary {
 
     async fn add_word(&self, entry: &VocabularyEntry) -> AtlasResult<()> {
         entry.validate()?;
+        let _guard = self.write_lock.lock().await;
         let mut normalized = entry.clone();
         normalized.word = entry.word.trim().to_owned();
         normalized.meaning = entry.meaning.trim().to_owned();

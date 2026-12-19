@@ -7,9 +7,13 @@ import type {
   VocabularyWordWithStatusDto,
 } from "../api/types";
 import { ConsentDialog } from "../components/ConsentDialog";
+import { joinDataPath } from "../utils/paths";
+import type { PlatformKind } from "../utils/platform";
 
 export interface VocabularyScreenProps {
   client: AtlasClient;
+  dataDir?: string;
+  platform?: PlatformKind;
 }
 
 const STUDY_MODES = [
@@ -20,7 +24,11 @@ const STUDY_MODES = [
   { value: "wrong_answer_review", label: "Wrong-Answer Review" },
 ] as const;
 
-export const VocabularyScreen: React.FC<VocabularyScreenProps> = ({ client }) => {
+export const VocabularyScreen: React.FC<VocabularyScreenProps> = ({
+  client,
+  dataDir = "",
+  platform,
+}) => {
   const [decks, setDecks] = useState<VocabularyDeckDto[]>([]);
   const [selectedDeckId, setSelectedDeckId] = useState<string>("");
   const [words, setWords] = useState<VocabularyWordWithStatusDto[]>([]);
@@ -30,8 +38,12 @@ export const VocabularyScreen: React.FC<VocabularyScreenProps> = ({ client }) =>
   const [newWord, setNewWord] = useState("");
   const [newMeaning, setNewMeaning] = useState("");
   const [bulkLines, setBulkLines] = useState("");
-  const [csvPath, setCsvPath] = useState("/atlas/data/deck.csv");
-  const [backupPath, setBackupPath] = useState("/atlas/data/vocab_backup.json");
+  const [csvPath, setCsvPath] = useState(() => joinDataPath(dataDir, "deck.csv", platform));
+  const [csvDirty, setCsvDirty] = useState(false);
+  const [backupPath, setBackupPath] = useState(() =>
+    joinDataPath(dataDir, "vocab_backup.json", platform),
+  );
+  const [backupDirty, setBackupDirty] = useState(false);
   const [studyMode, setStudyMode] = useState<string>("multiple_choice");
   const [quiz, setQuiz] = useState<QuizQuestionDto[]>([]);
   const [quizIndex, setQuizIndex] = useState(0);
@@ -66,6 +78,13 @@ export const VocabularyScreen: React.FC<VocabularyScreenProps> = ({ client }) =>
       setError(err instanceof Error ? err.message : String(err));
     }
   }, [client, selectedDeckId, searchQuery]);
+
+  useEffect(() => {
+    if (dataDir) {
+      if (!csvDirty) setCsvPath(joinDataPath(dataDir, "deck.csv", platform));
+      if (!backupDirty) setBackupPath(joinDataPath(dataDir, "vocab_backup.json", platform));
+    }
+  }, [dataDir, platform, csvDirty, backupDirty]);
 
   useEffect(() => {
     void loadDecksAndStats();
@@ -386,7 +405,10 @@ export const VocabularyScreen: React.FC<VocabularyScreenProps> = ({ client }) =>
                 style={{ flex: 1 }}
                 aria-label="CSV file path"
                 value={csvPath}
-                onChange={(e) => setCsvPath(e.target.value)}
+                onChange={(e) => {
+                  setCsvDirty(true);
+                  setCsvPath(e.target.value);
+                }}
               />
               <button
                 type="button"
@@ -418,7 +440,10 @@ export const VocabularyScreen: React.FC<VocabularyScreenProps> = ({ client }) =>
                 style={{ flex: 1 }}
                 aria-label="Vocabulary JSON backup path"
                 value={backupPath}
-                onChange={(e) => setBackupPath(e.target.value)}
+                onChange={(e) => {
+                  setBackupDirty(true);
+                  setBackupPath(e.target.value);
+                }}
               />
               <button
                 type="button"

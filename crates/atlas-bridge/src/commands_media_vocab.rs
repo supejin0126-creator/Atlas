@@ -539,13 +539,32 @@ impl AtlasRuntime {
     ) -> ApiResult<VocabularyImportReportDto> {
         let deck_id = VocabularyDeckId::from_uuid(parse_uuid(&req.deck_id, "deck_id")?);
         let (parsed, parse_invalid) = parse_bulk_vocabulary_lines(deck_id, &req.raw_lines);
+        let invalid_set: std::collections::HashSet<usize> = parse_invalid.iter().copied().collect();
+        let parsed_line_numbers: Vec<usize> = req
+            .raw_lines
+            .lines()
+            .enumerate()
+            .filter_map(|(idx, line)| {
+                let line_num = idx + 1;
+                (!line.trim().is_empty() && !invalid_set.contains(&line_num)).then_some(line_num)
+            })
+            .collect();
         let report = self
             .inner
             .vocab_library
             .add_words_batch(deck_id, &parsed)
             .await?;
         let mut invalid_rows = parse_invalid;
-        invalid_rows.extend(report.invalid_rows);
+        for batch_row in report.invalid_rows {
+            if let Some(&orig_line) = batch_row
+                .checked_sub(1)
+                .and_then(|i| parsed_line_numbers.get(i))
+            {
+                invalid_rows.push(orig_line);
+            } else {
+                invalid_rows.push(batch_row);
+            }
+        }
         invalid_rows.sort_unstable();
         invalid_rows.dedup();
         if let Err(err) = self.inner.search.rebuild_index().await {

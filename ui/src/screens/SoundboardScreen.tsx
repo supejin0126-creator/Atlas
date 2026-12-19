@@ -2,12 +2,20 @@ import React, { useCallback, useEffect, useState } from "react";
 import type { AtlasClient } from "../api/atlasClient";
 import type { SoundboardListDto, SoundItemDto } from "../api/types";
 import { ConsentDialog } from "../components/ConsentDialog";
+import { joinDataPath } from "../utils/paths";
+import type { PlatformKind } from "../utils/platform";
 
 export interface SoundboardScreenProps {
   client: AtlasClient;
+  dataDir?: string;
+  platform?: PlatformKind;
 }
 
-export const SoundboardScreen: React.FC<SoundboardScreenProps> = ({ client }) => {
+export const SoundboardScreen: React.FC<SoundboardScreenProps> = ({
+  client,
+  dataDir = "",
+  platform,
+}) => {
   const [data, setData] = useState<SoundboardListDto | null>(null);
   const [mp3Path, setMp3Path] = useState("");
   const [mp3Name, setMp3Name] = useState("");
@@ -16,7 +24,10 @@ export const SoundboardScreen: React.FC<SoundboardScreenProps> = ({ client }) =>
     "reference_original",
   );
   const [shortcutInput, setShortcutInput] = useState("");
-  const [backupPath, setBackupPath] = useState("/atlas/data/soundboard_manifest.json");
+  const [backupPath, setBackupPath] = useState(() =>
+    joinDataPath(dataDir, "soundboard_manifest.json", platform),
+  );
+  const [backupDirty, setBackupDirty] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<SoundItemDto | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -29,6 +40,12 @@ export const SoundboardScreen: React.FC<SoundboardScreenProps> = ({ client }) =>
       setError(err instanceof Error ? err.message : String(err));
     }
   }, [client]);
+
+  useEffect(() => {
+    if (!backupDirty && dataDir) {
+      setBackupPath(joinDataPath(dataDir, "soundboard_manifest.json", platform));
+    }
+  }, [dataDir, platform, backupDirty]);
 
   useEffect(() => {
     void load();
@@ -238,7 +255,10 @@ export const SoundboardScreen: React.FC<SoundboardScreenProps> = ({ client }) =>
           style={{ flex: 1 }}
           aria-label="Soundboard manifest path"
           value={backupPath}
-          onChange={(e) => setBackupPath(e.target.value)}
+          onChange={(e) => {
+            setBackupDirty(true);
+            setBackupPath(e.target.value);
+          }}
         />
         <button
           type="button"

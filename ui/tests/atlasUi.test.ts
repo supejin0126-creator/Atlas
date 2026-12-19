@@ -7,12 +7,32 @@ import {
   visibleWorldBounds,
   worldToScreen,
 } from "../src/utils/graphCanvas";
+import { joinDataPath } from "../src/utils/paths";
 import {
   isDualPanelAllowed,
   resolveEffectiveLayout,
   sanitizeActiveScreen,
   visibleNavItems,
 } from "../src/utils/platform";
+
+describe("Default data_dir path derivation", () => {
+  it("joins filenames using OS-appropriate separators without hardcoded roots", () => {
+    expect(joinDataPath("C:\\Users\\alice\\Atlas", "atlas_backup.db", "windows")).toBe(
+      "C:\\Users\\alice\\Atlas\\atlas_backup.db",
+    );
+    expect(joinDataPath("C:\\Users\\alice\\Atlas\\", "deck.csv", "windows")).toBe(
+      "C:\\Users\\alice\\Atlas\\deck.csv",
+    );
+    expect(joinDataPath("/home/alice/.local/share/atlas/", "soundboard_manifest.json", "linux")).toBe(
+      "/home/alice/.local/share/atlas/soundboard_manifest.json",
+    );
+    expect(joinDataPath("/data/user/0/app.atlas/files", "vocab_backup.json", "android")).toBe(
+      "/data/user/0/app.atlas/files/vocab_backup.json",
+    );
+    expect(joinDataPath("", "deck.csv", "windows")).toBe("deck.csv");
+    expect(joinDataPath(null, "/deck.csv")).toBe("deck.csv");
+  });
+});
 
 describe("Atlas platform layout rules (spec.md 7.2 & 13.4)", () => {
   it("hides Dual Panel and enforces mobile_single_panel on Android and mobile viewports", () => {
@@ -44,6 +64,7 @@ describe("Knowledge Graph 2D canvas math", () => {
 
     expect(clampZoom(0)).toBe(1.0);
     expect(clampZoom(Number.NaN)).toBe(1.0);
+    expect(clampZoom(Number.POSITIVE_INFINITY)).toBe(1.0);
     expect(clampZoom(10)).toBe(4.0);
     expect(clampZoom(0.05)).toBe(0.2);
 
@@ -55,6 +76,9 @@ describe("Knowledge Graph 2D canvas math", () => {
       600,
     );
     expect(hit).toBe("n1");
+    expect(
+      hitTestNode({ x: 0, y: 0 }, [{ node_id: "n1", x: 40, y: -20 }], camera, 800, 600),
+    ).toBeNull();
 
     const bounds = visibleWorldBounds(camera, 800, 600);
     expect(bounds.min_x).toBeLessThan(bounds.max_x);
@@ -63,8 +87,32 @@ describe("Knowledge Graph 2D canvas math", () => {
   });
 });
 
+describe("Explicit consent gating across destructive operations", () => {
+  it("rejects unconfirmed destructive IPC requests with consent_required", async () => {
+    const client = AtlasClient.forLocalPreview("windows");
+    const assertConsentRejected = async (promise: Promise<unknown>) => {
+      try {
+        await promise;
+        expect.unreachable("expected AtlasApiError(consent_required)");
+      } catch (err) {
+        expect(err).toBeInstanceOf(AtlasApiError);
+        expect((err as AtlasApiError).code).toBe("consent_required");
+      }
+    };
+
+    await assertConsentRejected(client.filesDelete("/atlas/workspace/notes.txt", true, false));
+    await assertConsentRejected(client.graphDeleteNode("node-1", false));
+    await assertConsentRejected(client.collectionsDelete("col-1", false));
+    await assertConsentRejected(client.tagsDelete("tag-1", false));
+    await assertConsentRejected(client.soundboardDelete("snd-1", false));
+    await assertConsentRejected(client.vocabDeleteDeck("deck-1", false));
+    await assertConsentRejected(client.vocabDeleteWord("word-1", false));
+    await assertConsentRejected(client.settingsDbRestore("/atlas/data/backup.db", false));
+  });
+});
+
 describe("AtlasClient typed IPC contract across all 10 screens", () => {
-  it("covers Home, Files (consent-gated delete), DualPanel, Graph, Search, Collections, Soundboard, Vocabulary, Indexing, and Settings", async () => {
+  it("covers Home, Files, DualPanel, Graph, Search, Collections, Soundboard, Vocabulary (5 modes + bulk), Indexing, and Settings", async () => {
     const client = AtlasClient.forLocalPreview("windows");
 
     // 1. Home
@@ -73,13 +121,10 @@ describe("AtlasClient typed IPC contract across all 10 screens", () => {
     expect(home.app_info.sync_status.implemented).toBe(false);
     expect(home.modules.length).toBeGreaterThanOrEqual(7);
 
-    // 2. Files + empty initial root resolution + consent enforcement
+    // 2. Files + empty initial root resolution + confirmed delete
     const defaultDir = await client.filesListDir({ path: "" });
     expect(defaultDir.current_path).toBe("/atlas/workspace");
     expect(defaultDir.entries.length).toBeGreaterThan(0);
-    await expect(
-      client.filesDelete("/atlas/workspace/notes.txt", true, false),
-    ).rejects.toBeInstanceOf(AtlasApiError);
     const delOk = await client.filesDelete("/atlas/workspace/notes.txt", true, true);
     expect(delOk.deleted).toBe(true);
 
@@ -98,10 +143,10 @@ describe("AtlasClient typed IPC contract across all 10 screens", () => {
     expect(searchRes.hits.some((h) => h.target === "vocabulary")).toBe(true);
 
     // 6. Collections & Tags
-    const col = await client.collectionsCreate("Phase 8 Test");
-    expect(col.name).toBe("Phase 8 Test");
-    const tag = await client.tagsCreate("tauri");
-    expect(tag.name).toBe("tauri");
+    const col = await client.collectionsCreate("Phase 9 Test");
+    expect(col.name).toBe("Phase 9 Test");
+    const tag = await client.tagsCreate("release");
+    expect(tag.name).toBe("release");
 
     // 7. Soundboard
     const sb = await client.soundboardList();
@@ -111,16 +156,40 @@ describe("AtlasClient typed IPC contract across all 10 screens", () => {
     const stopped = await client.soundboardStopAll();
     expect(stopped.active_tracks).toHaveLength(0);
 
-    // 8. Vocabulary (all 5 modes + SRS + offline pronunciation)
+    // 8. Vocabulary (bulk import, update, all 5 study modes, SRS, offline pronunciation)
     const decks = await client.vocabListDecks();
+    const bulkReport = await client.vocabImportBulk(
+      decks[0].id,
+      "concise - 간결한\ninvalid_row_only\n",
+    );
+    expect(bulkReport.imported_count).toBe(1);
+    expect(bulkReport.invalid_rows).toEqual([2]);
+
+    for (const mode of [
+      "flashcard",
+      "multiple_choice",
+      "subjective",
+      "random",
+      "wrong_answer_review",
+    ]) {
+      const qs = await client.vocabBuildQuiz(decks[0].id, mode, 5);
+      expect(qs.length).toBeGreaterThan(0);
+    }
+
     const quiz = await client.vocabBuildQuiz(decks[0].id, "multiple_choice", 5);
-    expect(quiz.length).toBeGreaterThan(0);
     const graded = await client.vocabSubmitAnswer({
       vocabulary_id: quiz[0].vocabulary_id,
       mode: "multiple_choice",
       user_answer: quiz[0].expected_meaning,
     });
     expect(graded.is_correct).toBe(true);
+    const updatedWord = await client.vocabUpdateWord({
+      id: quiz[0].vocabulary_id,
+      deck_id: decks[0].id,
+      word: quiz[0].prompt_word,
+      meaning: quiz[0].expected_meaning,
+    });
+    expect(updatedWord.word).toBe(quiz[0].prompt_word);
     const pron = await client.vocabPronounceOffline("resilient");
     expect(pron.spoken).toBe(true);
 

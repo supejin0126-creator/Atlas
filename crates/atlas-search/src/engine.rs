@@ -549,9 +549,12 @@ impl SearchEngine for TantivySearchEngine {
     }
 }
 
-#[async_trait]
-impl SearchIndexSink for TantivySearchEngine {
-    async fn index_file(&self, file: &FileRecord, extracted_text: Option<&str>) -> AtlasResult<()> {
+impl TantivySearchEngine {
+    async fn build_file_search_document(
+        &self,
+        file: &FileRecord,
+        extracted_text: Option<&str>,
+    ) -> SearchDocument {
         let target = if extracted_text.is_some() {
             SearchTarget::DocumentText
         } else {
@@ -561,7 +564,7 @@ impl SearchIndexSink for TantivySearchEngine {
         let mut tag_ids = Vec::new();
         let mut collection_ids = Vec::new();
         if let Some(storage) = &self.storage {
-            if let Ok(nodes) = storage.list_nodes(None).await {
+            if let Ok(nodes) = storage.list_nodes(Some("file")).await {
                 let matching_nodes: Vec<_> = nodes
                     .into_iter()
                     .filter(|n| n.file_id == Some(file.id))
@@ -588,7 +591,7 @@ impl SearchIndexSink for TantivySearchEngine {
             }
         }
 
-        let document = SearchDocument {
+        SearchDocument {
             doc_id: format!("file:{}", file.id),
             target,
             title: file.name.clone(),
@@ -599,8 +602,70 @@ impl SearchIndexSink for TantivySearchEngine {
             modified_at: file.modified_at,
             tag_ids,
             collection_ids,
-        };
+        }
+    }
+
+    async fn stage_document(&self, document: &SearchDocument) -> AtlasResult<()> {
+        validate_document(document)?;
+        let this = self.clone();
+        let document = document.clone();
+        tokio::task::spawn_blocking(move || {
+            let writer = this
+                .writer
+                .lock()
+                .map_err(|_| AtlasError::Internal("Tantivy writer mutex poisoned".to_owned()))?;
+            writer.delete_term(Term::from_field_text(this.schema.doc_id, &document.doc_id));
+            let tantivy_doc = to_tantivy_document(&this.schema, &document);
+            writer.add_document(tantivy_doc).map_err(|e| {
+                AtlasError::Storage(format!("failed to stage Tantivy document: {e}"))
+            })?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| AtlasError::Internal(format!("stage_document task failed: {e}")))?
+    }
+
+    async fn commit_and_reload(&self) -> AtlasResult<()> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut writer = this
+                .writer
+                .lock()
+                .map_err(|_| AtlasError::Internal("Tantivy writer mutex poisoned".to_owned()))?;
+            if let Err(err) = writer.commit() {
+                let _ = writer.rollback();
+                return Err(AtlasError::Storage(format!(
+                    "failed to commit Tantivy index batch: {err}"
+                )));
+            }
+            this.reader.reload().map_err(|e| {
+                AtlasError::Storage(format!("failed to reload Tantivy reader: {e}"))
+            })?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| AtlasError::Internal(format!("commit_and_reload task failed: {e}")))?
+    }
+}
+
+#[async_trait]
+impl SearchIndexSink for TantivySearchEngine {
+    async fn index_file(&self, file: &FileRecord, extracted_text: Option<&str>) -> AtlasResult<()> {
+        let document = self.build_file_search_document(file, extracted_text).await;
         self.index_document(&document).await
+    }
+
+    async fn index_file_staged(
+        &self,
+        file: &FileRecord,
+        extracted_text: Option<&str>,
+    ) -> AtlasResult<()> {
+        let document = self.build_file_search_document(file, extracted_text).await;
+        self.stage_document(&document).await
+    }
+
+    async fn flush(&self) -> AtlasResult<()> {
+        self.commit_and_reload().await
     }
 
     async fn remove_file(&self, file_id: FileId) -> AtlasResult<()> {

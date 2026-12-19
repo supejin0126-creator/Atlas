@@ -407,13 +407,11 @@ impl AtlasRuntime {
             .file_name()
             .ok_or_else(|| ApiError::validation("source_path has no file name"))?;
         let dest = dir.join(file_name);
-        let existed_before = tokio::fs::try_exists(&dest).await.unwrap_or(false);
-        let final_path = self
+        let (final_path, skipped) = self
             .inner
             .file_service
-            .copy_entry(&src, &dest, policy)
+            .copy_entry_outcome(&src, &dest, policy)
             .await?;
-        let skipped = policy == ConflictPolicy::Skip && existed_before && final_path == dest;
         Ok(FileOpResultDto {
             destination_path: final_path.display().to_string(),
             skipped,
@@ -435,13 +433,11 @@ impl AtlasRuntime {
             .file_name()
             .ok_or_else(|| ApiError::validation("source_path has no file name"))?;
         let dest = dir.join(file_name);
-        let existed_before = tokio::fs::try_exists(&dest).await.unwrap_or(false);
-        let final_path = self
+        let (final_path, skipped) = self
             .inner
             .file_service
-            .move_entry(&src, &dest, policy)
+            .move_entry_outcome(&src, &dest, policy)
             .await?;
-        let skipped = policy == ConflictPolicy::Skip && existed_before && final_path == dest;
         Ok(FileOpResultDto {
             destination_path: final_path.display().to_string(),
             skipped,

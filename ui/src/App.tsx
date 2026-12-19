@@ -107,15 +107,29 @@ export const App: React.FC<AppProps> = ({ client = atlasClient }) => {
       case "collections":
         return <CollectionsScreen client={client} />;
       case "soundboard":
-        return <SoundboardScreen client={client} />;
+        return (
+          <SoundboardScreen
+            client={client}
+            dataDir={appInfo?.data_dir ?? ""}
+            platform={platform}
+          />
+        );
       case "vocabulary":
-        return <VocabularyScreen client={client} />;
+        return (
+          <VocabularyScreen
+            client={client}
+            dataDir={appInfo?.data_dir ?? ""}
+            platform={platform}
+          />
+        );
       case "indexing":
         return <IndexingScreen client={client} />;
       case "settings":
         return (
           <SettingsScreen
             client={client}
+            dataDir={appInfo?.data_dir ?? ""}
+            platform={platform}
             onThemeChange={setTheme}
             onLayoutChange={setLayoutMode}
           />

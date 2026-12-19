@@ -4,6 +4,7 @@
 //! atomic temporary-file writes and restores them into [`SoundStore`] while
 //! detecting broken/missing source links cleanly.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -160,6 +161,9 @@ pub async fn load_library_manifest(source: &Path) -> AtlasResult<SoundboardManif
 }
 
 /// Restores sound entries from a JSON manifest into `store`, reporting any broken source links.
+///
+/// Pre-validates every entry in the manifest before writing anything to `store` so an invalid
+/// entry cannot leave a partial restore behind.
 pub async fn import_library_manifest<S: SoundStore>(
     store: &S,
     source: &Path,
@@ -167,10 +171,10 @@ pub async fn import_library_manifest<S: SoundStore>(
 ) -> AtlasResult<SoundboardRestoreReport> {
     let manifest = load_library_manifest(source).await?;
     let total_entries = manifest.sounds.len();
-    let mut imported = 0_usize;
-    let mut skipped_existing = 0_usize;
-    let mut broken_links = Vec::new();
 
+    // Pre-validate all manifest entries atomically before any DB mutation.
+    let mut seen_ids = HashSet::with_capacity(total_entries);
+    let mut seen_shortcuts = HashSet::new();
     for item in &manifest.sounds {
         if item.name.trim().is_empty() {
             return Err(AtlasError::Validation(
@@ -178,7 +182,31 @@ pub async fn import_library_manifest<S: SoundStore>(
             ));
         }
         validate_audio_format(&item.file_path)?;
+        if !seen_ids.insert(item.id) {
+            return Err(AtlasError::Validation(format!(
+                "manifest contains duplicate sound ID {}",
+                item.id
+            )));
+        }
+        if let Some(shortcut) = item
+            .shortcut
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !seen_shortcuts.insert(shortcut.to_owned()) {
+                return Err(AtlasError::Validation(format!(
+                    "manifest contains duplicate sound shortcut '{shortcut}'"
+                )));
+            }
+        }
+    }
 
+    let mut imported = 0_usize;
+    let mut skipped_existing = 0_usize;
+    let mut broken_links = Vec::new();
+
+    for item in &manifest.sounds {
         let file_exists = tokio::fs::try_exists(&item.file_path)
             .await
             .unwrap_or(false);
@@ -193,7 +221,7 @@ pub async fn import_library_manifest<S: SoundStore>(
 
         let record = SoundRecord {
             id: item.id,
-            name: item.name.clone(),
+            name: item.name.trim().to_owned(),
             file_path: item.file_path.clone(),
             is_copied_to_library: matches!(item.import_mode, SoundImportMode::CopyToLibrary),
             size_bytes: item.size_bytes,
@@ -201,7 +229,12 @@ pub async fn import_library_manifest<S: SoundStore>(
             category: item.category.clone(),
             description: item.description.clone(),
             is_favorite: item.is_favorite,
-            shortcut: item.shortcut.clone(),
+            shortcut: item
+                .shortcut
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             registered_at: item.registered_at,
         };
         store.upsert_sound(&record).await?;
@@ -295,5 +328,34 @@ mod tests {
             .expect("second import");
         assert_eq!(report2.imported, 0);
         assert_eq!(report2.skipped_existing, 2);
+    }
+
+    #[tokio::test]
+    async fn import_manifest_prevalidates_all_entries_before_mutating_storage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let valid_mp3 = dir.path().join("valid.mp3");
+        tokio::fs::write(&valid_mp3, crate::mp3_probe::minimal_silent_mp3_bytes())
+            .await
+            .expect("write mp3");
+
+        let valid_item = sample_item(valid_mp3, "ValidFirst");
+        let invalid_item = sample_item(dir.path().join("bad.wav"), "InvalidSecond");
+
+        let manifest_path = dir.path().join("invalid_manifest.json");
+        export_library_manifest(&[valid_item, invalid_item], &manifest_path, true)
+            .await
+            .expect("export manifest");
+
+        let storage = SqliteStorage::open_in_memory().expect("sqlite");
+        storage.initialize().await.expect("init");
+
+        let err = import_library_manifest(&storage, &manifest_path, true)
+            .await
+            .expect_err("manifest with non-MP3 second entry must fail");
+        assert!(matches!(err, AtlasError::UnsupportedFormat(_)));
+
+        // Storage MUST remain untouched (zero partial imports).
+        let stored = storage.list_sounds(None, false).await.expect("list");
+        assert!(stored.is_empty());
     }
 }

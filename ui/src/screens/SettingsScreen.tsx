@@ -2,21 +2,29 @@ import React, { useCallback, useEffect, useState } from "react";
 import type { AtlasClient } from "../api/atlasClient";
 import type { SettingsDto } from "../api/types";
 import { ConsentDialog } from "../components/ConsentDialog";
-import type { ThemeMode, UiLayoutMode } from "../utils/platform";
+import { joinDataPath } from "../utils/paths";
+import type { PlatformKind, ThemeMode, UiLayoutMode } from "../utils/platform";
 
 export interface SettingsScreenProps {
   client: AtlasClient;
+  dataDir?: string;
+  platform?: PlatformKind;
   onThemeChange: (theme: ThemeMode) => void;
   onLayoutChange: (layout: UiLayoutMode) => void;
 }
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   client,
+  dataDir = "",
+  platform,
   onThemeChange,
   onLayoutChange,
 }) => {
   const [settings, setSettings] = useState<SettingsDto | null>(null);
-  const [dbBackupPath, setDbBackupPath] = useState("/atlas/data/atlas_backup.db");
+  const [dbBackupPath, setDbBackupPath] = useState(() =>
+    joinDataPath(dataDir, "atlas_backup.db", platform),
+  );
+  const [dbBackupDirty, setDbBackupDirty] = useState(false);
   const [confirmRestore, setConfirmRestore] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -29,6 +37,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       setError(err instanceof Error ? err.message : String(err));
     }
   }, [client]);
+
+  useEffect(() => {
+    if (!dbBackupDirty && dataDir) {
+      setDbBackupPath(joinDataPath(dataDir, "atlas_backup.db", platform));
+    }
+  }, [dataDir, platform, dbBackupDirty]);
 
   useEffect(() => {
     void load();
@@ -124,7 +138,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               style={{ flex: 1 }}
               aria-label="Database backup file path"
               value={dbBackupPath}
-              onChange={(e) => setDbBackupPath(e.target.value)}
+              onChange={(e) => {
+                setDbBackupDirty(true);
+                setDbBackupPath(e.target.value);
+              }}
             />
             <button
               type="button"

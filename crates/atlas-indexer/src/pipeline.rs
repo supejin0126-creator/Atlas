@@ -31,6 +31,20 @@ pub trait SearchIndexSink: Send + Sync {
     /// Upserts a file's metadata and optional normalized extracted text into the search index.
     async fn index_file(&self, file: &FileRecord, extracted_text: Option<&str>) -> AtlasResult<()>;
 
+    /// Stages a file update without forcing an immediate disk commit during bulk indexing jobs.
+    async fn index_file_staged(
+        &self,
+        file: &FileRecord,
+        extracted_text: Option<&str>,
+    ) -> AtlasResult<()> {
+        self.index_file(file, extracted_text).await
+    }
+
+    /// Commits and reloads any staged search updates so they become immediately searchable.
+    async fn flush(&self) -> AtlasResult<()> {
+        Ok(())
+    }
+
     /// Removes a file from the search index when deleted or missing.
     async fn remove_file(&self, file_id: FileId) -> AtlasResult<()>;
 }
@@ -187,6 +201,14 @@ impl LocalIndexingController {
     /// Runs the full single-file pipeline (`Metadata -> Content -> Normalization -> Storage -> Sinks`)
     /// with incremental unchanged-file skipping and single-file error isolation.
     pub async fn index_single_path(&self, path: &Path) -> AtlasResult<IndexSingleOutcome> {
+        self.index_single_path_internal(path, false).await
+    }
+
+    async fn index_single_path_internal(
+        &self,
+        path: &Path,
+        defer_search_commit: bool,
+    ) -> AtlasResult<IndexSingleOutcome> {
         if self.policy.is_excluded(path)
             || (self.policy.skip_network_drives && is_network_path(path))
         {
@@ -300,10 +322,14 @@ impl LocalIndexingController {
 
         // Notify downstream sinks with failure isolation so a sink error does not lose metadata.
         if let Some(sink) = &self.search_sink {
-            if let Err(err) = sink
-                .index_file(&file_record, extracted_text.as_deref())
-                .await
-            {
+            let sink_res = if defer_search_commit {
+                sink.index_file_staged(&file_record, extracted_text.as_deref())
+                    .await
+            } else {
+                sink.index_file(&file_record, extracted_text.as_deref())
+                    .await
+            };
+            if let Err(err) = sink_res {
                 tracing::warn!(
                     file_id = %file_id,
                     error = %err,
@@ -595,7 +621,10 @@ impl IndexingController for LocalIndexingController {
                     if worker_cancel.is_cancelled() {
                         return (false, false);
                     }
-                    match worker_ctrl.index_single_path(&file_path).await {
+                    match worker_ctrl
+                        .index_single_path_internal(&file_path, true)
+                        .await
+                    {
                         Ok(IndexSingleOutcome::Indexed(_))
                         | Ok(IndexSingleOutcome::SkippedUnchanged(_))
                         | Ok(IndexSingleOutcome::SkippedExcluded)
@@ -645,6 +674,17 @@ impl IndexingController for LocalIndexingController {
                         s.processed += 1;
                         s.failed += 1;
                     });
+                }
+            }
+
+            // Flush staged search mutations once per batch job for high-throughput indexing (spec.md 18.2).
+            if let Some(sink) = &controller.search_sink {
+                if let Err(err) = sink.flush().await {
+                    tracing::warn!(
+                        job_id = %job_id,
+                        error = %err,
+                        "search sink flush failed after indexing job"
+                    );
                 }
             }
 

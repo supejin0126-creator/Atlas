@@ -399,6 +399,46 @@ impl LocalFileService {
         .await
         .map_err(|e| AtlasError::Internal(format!("find_duplicates task failed: {e}")))?
     }
+
+    /// Copies a file or directory and returns `(final_path, skipped)` atomically from the
+    /// underlying conflict-resolution decision (eliminating caller-side `try_exists` TOCTOU).
+    pub async fn copy_entry_outcome(
+        &self,
+        source: &Path,
+        destination: &Path,
+        conflict: ConflictPolicy,
+    ) -> AtlasResult<(PathBuf, bool)> {
+        let this = self.clone();
+        let src = source.to_path_buf();
+        let dst = destination.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let resolved_src = this.resolve_path(&src)?;
+            let resolved_dst = this.resolve_path(&dst)?;
+            copy_entry_sync_outcome(&resolved_src, &resolved_dst, conflict)
+        })
+        .await
+        .map_err(|e| AtlasError::Internal(format!("copy_entry task failed: {e}")))?
+    }
+
+    /// Moves a file or directory and returns `(final_path, skipped)` atomically from the
+    /// underlying conflict-resolution decision (eliminating caller-side `try_exists` TOCTOU).
+    pub async fn move_entry_outcome(
+        &self,
+        source: &Path,
+        destination: &Path,
+        conflict: ConflictPolicy,
+    ) -> AtlasResult<(PathBuf, bool)> {
+        let this = self.clone();
+        let src = source.to_path_buf();
+        let dst = destination.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let resolved_src = this.resolve_path(&src)?;
+            let resolved_dst = this.resolve_path(&dst)?;
+            move_entry_sync_outcome(&resolved_src, &resolved_dst, conflict)
+        })
+        .await
+        .map_err(|e| AtlasError::Internal(format!("move_entry task failed: {e}")))?
+    }
 }
 
 #[async_trait]
@@ -714,6 +754,14 @@ fn copy_entry_sync(
     destination: &Path,
     conflict: ConflictPolicy,
 ) -> AtlasResult<PathBuf> {
+    copy_entry_sync_outcome(source, destination, conflict).map(|(path, _)| path)
+}
+
+fn copy_entry_sync_outcome(
+    source: &Path,
+    destination: &Path,
+    conflict: ConflictPolicy,
+) -> AtlasResult<(PathBuf, bool)> {
     let src_meta = map_fs_err(source, fs::symlink_metadata(source))?;
     if src_meta.file_type().is_symlink() {
         return Err(AtlasError::PathViolation(
@@ -724,7 +772,7 @@ fn copy_entry_sync(
     guard_not_self_or_descendant(source, destination)?;
 
     let target = match resolve_conflict(destination, conflict)? {
-        ResolvedDestination::Skip(existing) => return Ok(existing),
+        ResolvedDestination::Skip(existing) => return Ok((existing, true)),
         ResolvedDestination::Write(path) => path,
     };
 
@@ -752,7 +800,7 @@ fn copy_entry_sync(
                     let _ = remove_entry_sync(&backup, &meta);
                 }
             }
-            Ok(target)
+            Ok((target, false))
         }
         Err(err) => {
             if let Some(backup) = displaced {
@@ -795,6 +843,14 @@ fn move_entry_sync(
     destination: &Path,
     conflict: ConflictPolicy,
 ) -> AtlasResult<PathBuf> {
+    move_entry_sync_outcome(source, destination, conflict).map(|(path, _)| path)
+}
+
+fn move_entry_sync_outcome(
+    source: &Path,
+    destination: &Path,
+    conflict: ConflictPolicy,
+) -> AtlasResult<(PathBuf, bool)> {
     let src_meta = map_fs_err(source, fs::symlink_metadata(source))?;
     if src_meta.file_type().is_symlink() {
         return Err(AtlasError::PathViolation(
@@ -805,7 +861,7 @@ fn move_entry_sync(
     guard_not_self_or_descendant(source, destination)?;
 
     let target = match resolve_conflict(destination, conflict)? {
-        ResolvedDestination::Skip(existing) => return Ok(existing),
+        ResolvedDestination::Skip(existing) => return Ok((existing, true)),
         ResolvedDestination::Write(path) => path,
     };
 
@@ -843,7 +899,7 @@ fn move_entry_sync(
                     let _ = remove_entry_sync(&backup, &meta);
                 }
             }
-            Ok(target)
+            Ok((target, false))
         }
         Err(err) => {
             if let Some(backup) = displaced {

@@ -12,6 +12,26 @@ use atlas_core::{
     ModuleId, VocabularyDeckId, VocabularyId,
 };
 
+pub mod csv_io;
+pub mod learning;
+pub mod library;
+pub mod pronunciation;
+
+pub use csv_io::{
+    export_vocabulary_backup, format_csv_row, import_vocabulary_backup,
+    parse_bulk_vocabulary_lines, parse_csv_records, parse_vocabulary_csv, VocabularyBackupManifest,
+    VocabularyRestoreReport, CSV_HEADER, VOCABULARY_BACKUP_VERSION,
+};
+pub use learning::{
+    learning_status_to_storage_slug, storage_slug_to_learning_status, study_mode_to_storage_slug,
+    LocalLearningEngine, SimpleSrsEngine, MAX_SRS_INTERVAL_DAYS,
+};
+pub use library::{
+    difficulty_to_u8, pos_to_slug, slug_to_pos, u8_to_difficulty, SqliteVocabularyLibrary,
+    DELETE_DECK_CONSENT_ACTION, DELETE_WORD_CONSENT_ACTION,
+};
+pub use pronunciation::LocalPronunciationService;
+
 /// Optional grammatical part of speech (spec.md 12.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

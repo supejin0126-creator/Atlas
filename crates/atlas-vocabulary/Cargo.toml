@@ -3,7 +3,7 @@ name = "atlas-vocabulary"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Personal English vocabulary decks, study modes, spaced repetition, and offline pronunciation contracts for Atlas"
+description = "Personal English vocabulary decks, study modes, spaced repetition, CSV I/O, and offline pronunciation for Atlas"
 
 [lints]
 workspace = true
@@ -11,10 +11,13 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 atlas-core.workspace = true
+atlas-storage.workspace = true
 chrono.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio.workspace = true

@@ -35,6 +35,16 @@ impl StorageModule {
         }
     }
 
+    /// Creates a storage module sharing an existing [`SqliteStorage`] handle so only one
+    /// SQLite connection holds the database file open (required for live Windows restore).
+    #[must_use]
+    pub const fn with_storage(storage: SqliteStorage) -> Self {
+        Self {
+            storage: Some(storage),
+            use_in_memory: false,
+        }
+    }
+
     /// Returns a handle to the initialized [`SqliteStorage`], if running.
     #[must_use]
     pub fn storage(&self) -> Option<&SqliteStorage> {
@@ -54,18 +64,21 @@ impl Module for StorageModule {
     }
 
     async fn init(&mut self, ctx: ModuleContext) -> AtlasResult<()> {
-        let db_path = ctx.config().database_path.clone();
-        let use_in_memory = self.use_in_memory;
-
-        let storage = tokio::task::spawn_blocking(move || {
-            if use_in_memory {
-                SqliteStorage::open_in_memory()
-            } else {
-                SqliteStorage::open(db_path)
-            }
-        })
-        .await
-        .map_err(|e| AtlasError::Internal(format!("storage open task failed: {e}")))??;
+        let storage = if let Some(existing) = self.storage.clone() {
+            existing
+        } else {
+            let db_path = ctx.config().database_path.clone();
+            let use_in_memory = self.use_in_memory;
+            tokio::task::spawn_blocking(move || {
+                if use_in_memory {
+                    SqliteStorage::open_in_memory()
+                } else {
+                    SqliteStorage::open(db_path)
+                }
+            })
+            .await
+            .map_err(|e| AtlasError::Internal(format!("storage open task failed: {e}")))??
+        };
 
         storage.initialize().await?;
         let health = storage.health_check().await?;

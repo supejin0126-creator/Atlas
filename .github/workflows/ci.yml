@@ -16,6 +16,25 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  ui:
+    name: UI Typecheck, Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install UI dependencies
+        run: npm --prefix ui ci
+      - name: Typecheck UI
+        run: npm --prefix ui run typecheck
+      - name: Run UI tests
+        run: npm --prefix ui test
+      - name: Build UI bundle
+        run: npm --prefix ui run build
+
   fmt:
     name: Format Check
     runs-on: ubuntu-latest
@@ -29,6 +48,7 @@ jobs:
 
   clippy:
     name: Clippy (${{ matrix.os }})
+    needs: [ui]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -36,6 +56,20 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install UI dependencies for Tauri context
+        run: npm --prefix ui ci
+      - name: Build UI dist for Tauri context
+        run: npm --prefix ui run build
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -45,6 +79,7 @@ jobs:
 
   test:
     name: Build & Test (${{ matrix.os }})
+    needs: [ui]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -52,6 +87,20 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install UI dependencies for Tauri context
+        run: npm --prefix ui ci
+      - name: Build UI dist for Tauri context
+        run: npm --prefix ui run build
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build workspace
@@ -61,9 +110,19 @@ jobs:
 
   android-check:
     name: Android Cross-Check (aarch64-linux-android)
+    needs: [ui]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install UI dependencies for Tauri context
+        run: npm --prefix ui ci
+      - name: Build UI dist for Tauri context
+        run: npm --prefix ui run build
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
@@ -82,4 +141,4 @@ jobs:
           echo "AR_aarch64_linux_android=$TOOLCHAIN_BIN/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOLCHAIN_BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
       - name: Check Android target compilation
-        run: cargo check --workspace --target aarch64-linux-android
+        run: cargo check --workspace --all-targets --target aarch64-linux-android

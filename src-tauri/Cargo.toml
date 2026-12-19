@@ -1,0 +1,28 @@
+[package]
+name = "atlas-tauri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Atlas Tauri v2 desktop (Windows/Linux) and mobile (Android) application shell"
+
+[lib]
+name = "atlas_tauri_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+atlas-bridge.workspace = true
+atlas-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

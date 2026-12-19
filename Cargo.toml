@@ -10,6 +10,8 @@ members = [
     "crates/atlas-soundboard",
     "crates/atlas-vocabulary",
     "crates/atlas-extensions",
+    "crates/atlas-bridge",
+    "src-tauri",
 ]
 
 [workspace.package]
@@ -41,6 +43,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 
+atlas-bridge = { path = "crates/atlas-bridge" }
 atlas-core = { path = "crates/atlas-core" }
+atlas-extensions = { path = "crates/atlas-extensions" }
+atlas-files = { path = "crates/atlas-files" }
+atlas-graph = { path = "crates/atlas-graph" }
 atlas-indexer = { path = "crates/atlas-indexer" }
+atlas-search = { path = "crates/atlas-search" }
+atlas-soundboard = { path = "crates/atlas-soundboard" }
 atlas-storage = { path = "crates/atlas-storage" }
+atlas-vocabulary = { path = "crates/atlas-vocabulary" }

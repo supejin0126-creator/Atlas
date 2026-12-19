@@ -6,11 +6,14 @@
 
 # Node / Frontend (Tauri UI)
 node_modules/
+ui/node_modules/
 dist/
+ui/dist/
 dist-ssr/
 .vite/
 *.tsbuildinfo
 .pnpm-store/
+src-tauri/gen/schemas/
 
 # Android / Tauri mobile build artifacts
 **/gen/android/app/build/

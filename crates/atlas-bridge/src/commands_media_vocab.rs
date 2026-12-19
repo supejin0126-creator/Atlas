@@ -1,7 +1,7 @@
 //! Soundboard, Vocabulary, and Settings commands on [`AtlasRuntime`].
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chrono::{NaiveDate, Utc};
 
@@ -82,7 +82,7 @@ impl AtlasRuntime {
                 )));
             }
         };
-        let path = Path::new(&req.source_path);
+        let path = self.resolve_confined_path(&req.source_path, "source_path")?;
         let name = req
             .name
             .filter(|n| !n.trim().is_empty())
@@ -92,7 +92,7 @@ impl AtlasRuntime {
         let mut item = self
             .inner
             .sound_library
-            .import_mp3(path, name, req.category, mode)
+            .import_mp3(&path, name, req.category, mode)
             .await?;
 
         if let Some(shortcut) = req.shortcut.filter(|s| !s.trim().is_empty()) {
@@ -278,7 +278,7 @@ impl AtlasRuntime {
         &self,
         req: SoundboardBackupRequest,
     ) -> ApiResult<SoundboardBackupResponse> {
-        let dest = PathBuf::from(&req.destination_path);
+        let dest = self.resolve_confined_write_path(&req.destination_path, "destination_path")?;
         let sounds = self.inner.sound_library.list_sounds(None).await?;
         let manifest = export_library_manifest(&sounds, &dest, true).await?;
         Ok(SoundboardBackupResponse {
@@ -292,12 +292,10 @@ impl AtlasRuntime {
         &self,
         req: SoundboardRestoreRequest,
     ) -> ApiResult<SoundboardRestoreResponse> {
-        let report = import_library_manifest(
-            &self.inner.storage,
-            Path::new(&req.manifest_path),
-            req.overwrite_existing,
-        )
-        .await?;
+        let manifest_path = self.resolve_confined_path(&req.manifest_path, "manifest_path")?;
+        let report =
+            import_library_manifest(&self.inner.storage, &manifest_path, req.overwrite_existing)
+                .await?;
         Ok(SoundboardRestoreResponse {
             imported_count: report.imported,
             skipped_count: report.skipped_existing,
@@ -438,7 +436,9 @@ impl AtlasRuntime {
             .vocab_library
             .delete_deck(deck_id, &consent)
             .await?;
-        let _ = self.inner.search.rebuild_index().await;
+        if let Err(err) = self.inner.search.rebuild_index().await {
+            tracing::warn!(error = %err, "search index rebuild failed after vocab_delete_deck");
+        }
         Ok(DeletedResponse { deleted: true })
     }
 
@@ -475,7 +475,9 @@ impl AtlasRuntime {
         let deck_id = VocabularyDeckId::from_uuid(parse_uuid(&req.deck_id, "deck_id")?);
         let entry = build_vocab_entry(VocabularyId::new(), deck_id, req)?;
         self.inner.vocab_library.add_word(&entry).await?;
-        let _ = self.index_vocab_in_search(&entry).await;
+        if let Err(err) = self.index_vocab_in_search(&entry).await {
+            tracing::warn!(error = %err.message, "search index update failed after vocab_add_word");
+        }
         let saved = self
             .inner
             .vocab_library
@@ -498,7 +500,9 @@ impl AtlasRuntime {
         let deck_id = VocabularyDeckId::from_uuid(parse_uuid(&req.deck_id, "deck_id")?);
         let entry = build_vocab_entry(id, deck_id, req)?;
         self.inner.vocab_library.update_word(&entry).await?;
-        let _ = self.index_vocab_in_search(&entry).await;
+        if let Err(err) = self.index_vocab_in_search(&entry).await {
+            tracing::warn!(error = %err.message, "search index update failed after vocab_update_word");
+        }
         let saved = self
             .inner
             .vocab_library
@@ -517,11 +521,14 @@ impl AtlasRuntime {
         let consent = require_consent(DELETE_WORD_CONSENT_ACTION, req.confirmed)?;
         let id = VocabularyId::from_uuid(parse_uuid(&req.id, "id")?);
         self.inner.vocab_library.delete_word(id, &consent).await?;
-        let _ = self
+        if let Err(err) = self
             .inner
             .search
             .remove_document(&format!("vocab:{id}"))
-            .await;
+            .await
+        {
+            tracing::warn!(error = %err, "search document removal failed after vocab_delete_word");
+        }
         Ok(DeletedResponse { deleted: true })
     }
 
@@ -541,7 +548,9 @@ impl AtlasRuntime {
         invalid_rows.extend(report.invalid_rows);
         invalid_rows.sort_unstable();
         invalid_rows.dedup();
-        let _ = self.inner.search.rebuild_index().await;
+        if let Err(err) = self.inner.search.rebuild_index().await {
+            tracing::warn!(error = %err, "search index rebuild failed after vocab_import_bulk");
+        }
         Ok(VocabularyImportReportDto {
             imported_count: report.imported_count,
             duplicate_words: report.duplicate_words,
@@ -555,12 +564,15 @@ impl AtlasRuntime {
         req: VocabCsvPathRequest,
     ) -> ApiResult<VocabularyImportReportDto> {
         let deck_id = VocabularyDeckId::from_uuid(parse_uuid(&req.deck_id, "deck_id")?);
+        let csv_path = self.resolve_confined_path(&req.csv_path, "csv_path")?;
         let report = self
             .inner
             .vocab_library
-            .import_csv(deck_id, Path::new(&req.csv_path))
+            .import_csv(deck_id, &csv_path)
             .await?;
-        let _ = self.inner.search.rebuild_index().await;
+        if let Err(err) = self.inner.search.rebuild_index().await {
+            tracing::warn!(error = %err, "search index rebuild failed after vocab_import_csv");
+        }
         Ok(import_report_to_dto(report))
     }
 
@@ -570,14 +582,15 @@ impl AtlasRuntime {
         req: VocabCsvPathRequest,
     ) -> ApiResult<VocabCsvExportResponse> {
         let deck_id = VocabularyDeckId::from_uuid(parse_uuid(&req.deck_id, "deck_id")?);
+        let csv_path = self.resolve_confined_write_path(&req.csv_path, "csv_path")?;
         let exported_count = self
             .inner
             .vocab_library
-            .export_csv(deck_id, Path::new(&req.csv_path))
+            .export_csv(deck_id, &csv_path)
             .await?;
         Ok(VocabCsvExportResponse {
             exported_count,
-            path: req.csv_path,
+            path: csv_path.display().to_string(),
         })
     }
 
@@ -589,7 +602,9 @@ impl AtlasRuntime {
         let src = VocabularyDeckId::from_uuid(parse_uuid(&req.source_deck_id, "source_deck_id")?);
         let dst = VocabularyDeckId::from_uuid(parse_uuid(&req.target_deck_id, "target_deck_id")?);
         let report = self.inner.vocab_library.import_from_deck(src, dst).await?;
-        let _ = self.inner.search.rebuild_index().await;
+        if let Err(err) = self.inner.search.rebuild_index().await {
+            tracing::warn!(error = %err, "search index rebuild failed after vocab_import_from_deck");
+        }
         Ok(import_report_to_dto(report))
     }
 
@@ -731,7 +746,7 @@ impl AtlasRuntime {
 
     /// Exports all vocabulary decks and entries to a local JSON backup.
     pub async fn vocab_backup(&self, req: VocabBackupRequest) -> ApiResult<VocabBackupResponse> {
-        let dest = PathBuf::from(&req.destination_path);
+        let dest = self.resolve_confined_write_path(&req.destination_path, "destination_path")?;
         let manifest = export_vocabulary_backup(&self.inner.vocab_library, &dest, true).await?;
         Ok(VocabBackupResponse {
             decks_exported: manifest.decks.len(),
@@ -742,13 +757,13 @@ impl AtlasRuntime {
 
     /// Restores vocabulary decks and entries from a local JSON backup.
     pub async fn vocab_restore(&self, req: VocabRestoreRequest) -> ApiResult<VocabRestoreResponse> {
-        let report = import_vocabulary_backup(
-            &self.inner.vocab_library,
-            Path::new(&req.backup_path),
-            req.overwrite_decks,
-        )
-        .await?;
-        let _ = self.inner.search.rebuild_index().await;
+        let backup_path = self.resolve_confined_path(&req.backup_path, "backup_path")?;
+        let report =
+            import_vocabulary_backup(&self.inner.vocab_library, &backup_path, req.overwrite_decks)
+                .await?;
+        if let Err(err) = self.inner.search.rebuild_index().await {
+            tracing::warn!(error = %err, "search index rebuild failed after vocab_restore");
+        }
         Ok(VocabRestoreResponse {
             decks_created: report.decks_imported,
             decks_skipped: report.decks_skipped,
@@ -886,27 +901,8 @@ impl AtlasRuntime {
             None => None,
         };
 
-        {
-            let mut g = self.inner.settings.write().await;
-            if let Some(theme) = &req.theme {
-                g.theme = theme.clone();
-            }
-            if let Some(layout) = parsed_layout {
-                g.layout_mode = layout;
-            }
-            if let Some(c) = req.max_concurrency {
-                g.max_concurrency = c;
-            }
-            if let Some(mb) = req.max_file_size_mb {
-                g.max_file_size_mb = mb;
-            }
-            if let Some(roots) = &resolved_roots {
-                g.indexed_roots = roots.clone();
-            }
-        }
-
-        if let Some(theme) = req.theme {
-            if let Ok(json) = serde_json::to_string(&theme) {
+        if let Some(theme) = &req.theme {
+            if let Ok(json) = serde_json::to_string(theme) {
                 self.persist_setting(SETTING_THEME, json).await?;
             }
         }
@@ -925,9 +921,28 @@ impl AtlasRuntime {
                 self.persist_setting(SETTING_MAX_FILE_SIZE_MB, json).await?;
             }
         }
-        if let Some(roots) = resolved_roots {
-            if let Ok(json) = serde_json::to_string(&roots) {
+        if let Some(roots) = &resolved_roots {
+            if let Ok(json) = serde_json::to_string(roots) {
                 self.persist_setting(SETTING_INDEX_ROOTS, json).await?;
+            }
+        }
+
+        {
+            let mut g = self.inner.settings.write().await;
+            if let Some(theme) = req.theme {
+                g.theme = theme;
+            }
+            if let Some(layout) = parsed_layout {
+                g.layout_mode = layout;
+            }
+            if let Some(c) = req.max_concurrency {
+                g.max_concurrency = c;
+            }
+            if let Some(mb) = req.max_file_size_mb {
+                g.max_file_size_mb = mb;
+            }
+            if let Some(roots) = resolved_roots {
+                g.indexed_roots = roots;
             }
         }
 
@@ -946,7 +961,7 @@ impl AtlasRuntime {
 
     /// Creates a consistent local SQLite database backup.
     pub async fn settings_db_backup(&self, req: DbBackupRequest) -> ApiResult<DbBackupResponse> {
-        let dest = PathBuf::from(&req.destination_path);
+        let dest = self.resolve_confined_write_path(&req.destination_path, "destination_path")?;
         let meta = self.inner.storage.backup(&dest).await?;
         Ok(DbBackupResponse {
             path: meta.path.display().to_string(),
@@ -957,12 +972,12 @@ impl AtlasRuntime {
     /// Restores the SQLite database from a verified backup after explicit user confirmation.
     pub async fn settings_db_restore(&self, req: DbRestoreRequest) -> ApiResult<DbRestoreResponse> {
         let _consent = require_consent("restore_database", req.confirmed)?;
-        self.inner
-            .storage
-            .restore(Path::new(&req.backup_path))
-            .await?;
+        let backup_path = self.resolve_confined_write_path(&req.backup_path, "backup_path")?;
+        self.inner.storage.restore(&backup_path).await?;
         self.reload_persisted_settings().await?;
-        let _ = self.inner.search.rebuild_index().await;
+        if let Err(err) = self.inner.search.rebuild_index().await {
+            tracing::warn!(error = %err, "search index rebuild failed after settings_db_restore");
+        }
         let integrity_ok = self.inner.storage.integrity_check().await?;
         Ok(DbRestoreResponse {
             restored: true,

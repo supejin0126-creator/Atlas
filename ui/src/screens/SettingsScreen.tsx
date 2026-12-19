@@ -58,10 +58,15 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               aria-label="Theme selector"
               value={settings.theme}
               onChange={async (e) => {
-                const next = e.target.value as ThemeMode;
-                const updated = await client.settingsUpdate({ theme: next });
-                setSettings(updated);
-                onThemeChange(updated.theme);
+                setError(null);
+                try {
+                  const next = e.target.value as ThemeMode;
+                  const updated = await client.settingsUpdate({ theme: next });
+                  setSettings(updated);
+                  onThemeChange(updated.theme);
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : String(err));
+                }
               }}
             >
               <option value="light">Light</option>
@@ -76,10 +81,15 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               value={settings.layout_mode}
               disabled={!settings.dual_panel_supported}
               onChange={async (e) => {
-                const next = e.target.value as UiLayoutMode;
-                const updated = await client.settingsUpdate({ layout_mode: next });
-                setSettings(updated);
-                onLayoutChange(updated.layout_mode);
+                setError(null);
+                try {
+                  const next = e.target.value as UiLayoutMode;
+                  const updated = await client.settingsUpdate({ layout_mode: next });
+                  setSettings(updated);
+                  onLayoutChange(updated.layout_mode);
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : String(err));
+                }
               }}
             >
               <option value="desktop_explorer">Desktop Explorer</option>
@@ -120,10 +130,15 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               type="button"
               className="atlas-btn"
               onClick={async () => {
-                const res = await client.settingsDbIntegrity();
-                setStatusMsg(
-                  `Integrity check: ${res.integrity_ok ? "OK" : "FAILED"} (v${res.schema_version})`,
-                );
+                setError(null);
+                try {
+                  const res = await client.settingsDbIntegrity();
+                  setStatusMsg(
+                    `Integrity check: ${res.integrity_ok ? "OK" : "FAILED"} (v${res.schema_version})`,
+                  );
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : String(err));
+                }
               }}
             >
               Check Integrity
@@ -132,8 +147,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               type="button"
               className="atlas-btn"
               onClick={async () => {
-                const res = await client.settingsDbBackup(dbBackupPath);
-                setStatusMsg(`Database backed up to ${res.path}.`);
+                setError(null);
+                try {
+                  const res = await client.settingsDbBackup(dbBackupPath);
+                  setStatusMsg(`Database backed up to ${res.path}.`);
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : String(err));
+                }
               }}
             >
               Backup DB
@@ -194,14 +214,20 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         actionLabel="Confirm Restore"
         onCancel={() => setConfirmRestore(false)}
         onConfirm={async () => {
-          const res = await client.settingsDbRestore(dbBackupPath, true);
-          setConfirmRestore(false);
-          setStatusMsg(
-            res.restored
-              ? `Database restored (integrity: ${res.integrity_ok ? "OK" : "FAILED"}).`
-              : "Restore did not complete.",
-          );
-          await load();
+          setError(null);
+          try {
+            const res = await client.settingsDbRestore(dbBackupPath, true);
+            setConfirmRestore(false);
+            setStatusMsg(
+              res.restored
+                ? `Database restored (integrity: ${res.integrity_ok ? "OK" : "FAILED"}).`
+                : "Restore did not complete.",
+            );
+            await load();
+          } catch (err) {
+            setConfirmRestore(false);
+            setError(err instanceof Error ? err.message : String(err));
+          }
         }}
       />
     </div>

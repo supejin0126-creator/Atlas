@@ -53,6 +53,12 @@ export const FilesScreen: React.FC<FilesScreenProps> = ({ client, initialPath })
   );
 
   useEffect(() => {
+    if (initialPath && currentPath === "") {
+      setCurrentPath(initialPath);
+    }
+  }, [initialPath, currentPath]);
+
+  useEffect(() => {
     void loadDir(currentPath);
   }, [loadDir, currentPath]);
 

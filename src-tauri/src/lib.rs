@@ -10,13 +10,15 @@ use atlas_core::{init_logging, AppConfig};
 pub mod commands;
 
 /// Resolves default local data and workspace directories for the running platform.
-fn resolve_default_paths(app: &tauri::App) -> (PathBuf, PathBuf) {
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("atlas-local-data"));
+///
+/// Fails explicitly if the platform data directory cannot be resolved so user databases
+/// and files are never silently placed into volatile OS temp directories.
+fn resolve_default_paths(
+    app: &tauri::App,
+) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+    let data_dir = app.path().app_data_dir()?;
     let workspace_dir = data_dir.join("workspace");
-    (data_dir, workspace_dir)
+    Ok((data_dir, workspace_dir))
 }
 
 /// Starts the Tauri v2 application shell for desktop (Windows/Linux) and Android mobile.
@@ -24,7 +26,7 @@ fn resolve_default_paths(app: &tauri::App) -> (PathBuf, PathBuf) {
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            let (data_dir, workspace_dir) = resolve_default_paths(app);
+            let (data_dir, workspace_dir) = resolve_default_paths(app)?;
             let config = AppConfig::for_data_dir(data_dir);
             let _ = init_logging(&config.logging);
 

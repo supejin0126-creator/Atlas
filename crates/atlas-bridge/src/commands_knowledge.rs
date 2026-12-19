@@ -645,12 +645,32 @@ impl AtlasRuntime {
             Some(list) if !list.is_empty() => {
                 let mut resolved = Vec::with_capacity(list.len());
                 for item in list {
-                    let path = self.inner.explorer.resolve_path(Path::new(&item))?;
+                    if item.trim().is_empty() {
+                        return Err(ApiError::new(
+                            "path_violation",
+                            "indexing root path must not be empty",
+                        ));
+                    }
+                    let path = atlas_core::validate_within_root(
+                        &self.inner.root_dir,
+                        Path::new(item.trim()),
+                    )?;
                     resolved.push(path);
                 }
                 resolved
             }
-            _ => self.inner.settings.read().await.indexed_roots.clone(),
+            _ => {
+                let persisted = self.inner.settings.read().await.indexed_roots.clone();
+                let mut resolved = Vec::with_capacity(persisted.len());
+                for item in persisted {
+                    let path = atlas_core::validate_within_root(&self.inner.root_dir, &item)?;
+                    resolved.push(path);
+                }
+                if resolved.is_empty() {
+                    resolved.push(self.inner.root_dir.clone());
+                }
+                resolved
+            }
         };
 
         let job_id = self.inner.indexer.start_job(roots).await?;

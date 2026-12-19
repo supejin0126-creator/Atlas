@@ -326,7 +326,8 @@ export function createLocalPreviewAdapter(initialPlatform: PlatformKind = "windo
       }
 
       case "files_list_dir": {
-        const path = String(req.path ?? "/atlas/workspace");
+        const rawPath = typeof req.path === "string" ? req.path.trim() : "";
+        const path = rawPath || "/atlas/workspace";
         const filterQuery = String(req.filter_query ?? "").toLowerCase();
         const filtered = files.filter((f) =>
           filterQuery ? f.name.toLowerCase().includes(filterQuery) : true,

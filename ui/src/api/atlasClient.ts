@@ -430,6 +430,20 @@ export class AtlasClient {
     return this.call("vocab_add_word", req);
   }
 
+  vocabUpdateWord(req: {
+    id: string;
+    deck_id: string;
+    word: string;
+    meaning: string;
+    pronunciation?: string;
+    example?: string;
+    part_of_speech?: string;
+    memo?: string;
+    difficulty?: string;
+  }): Promise<VocabularyWordWithStatusDto> {
+    return this.call("vocab_update_word", req);
+  }
+
   vocabDeleteWord(id: string, confirmed: boolean): Promise<{ deleted: boolean }> {
     return this.call("vocab_delete_word", { id, confirmed });
   }

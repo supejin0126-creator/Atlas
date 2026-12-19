@@ -93,14 +93,12 @@ export const App: React.FC<AppProps> = ({ client = atlasClient }) => {
       case "home":
         return <HomeScreen client={client} onNavigate={navigate} />;
       case "files":
-        return (
-          <FilesScreen client={client} initialPath={appInfo?.root_dir ?? "/atlas/workspace"} />
-        );
+        return <FilesScreen client={client} initialPath={appInfo?.root_dir ?? ""} />;
       case "dual_panel":
         return isDualPanelAllowed(platform, viewportWidth) ? (
           <DualPanelScreen client={client} />
         ) : (
-          <FilesScreen client={client} initialPath={appInfo?.root_dir ?? "/atlas/workspace"} />
+          <FilesScreen client={client} initialPath={appInfo?.root_dir ?? ""} />
         );
       case "graph":
         return <KnowledgeGraphScreen client={client} />;

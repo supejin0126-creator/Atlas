@@ -389,7 +389,7 @@ async fn full_ten_screen_runtime_end_to_end() {
     .expect("delete tag");
 
     // 7. Soundboard: import MP3, play/pause/seek/volume/mode/shortcut/backup/restore/delete
-    let mp3_path = dir.path().join("custom.mp3");
+    let mp3_path = workspace.join("custom.mp3");
     tokio::fs::write(&mp3_path, minimal_silent_mp3_bytes())
         .await
         .expect("write mp3");
@@ -459,7 +459,7 @@ async fn full_ten_screen_runtime_end_to_end() {
         .expect("shortcut");
     assert_eq!(trig.active_tracks.len(), 1);
 
-    let sb_manifest = dir.path().join("soundboard.json");
+    let sb_manifest = data_dir.join("backups").join("soundboard.json");
     let sb_bak = rt
         .soundboard_backup(SoundboardBackupRequest {
             destination_path: sb_manifest.display().to_string(),
@@ -553,7 +553,7 @@ async fn full_ten_screen_runtime_end_to_end() {
         .expect("import from deck");
     assert_eq!(from_deck.imported_count, 3);
 
-    let csv_path = dir.path().join("vocab.csv");
+    let csv_path = workspace.join("vocab.csv");
     let csv_exp = rt
         .vocab_export_csv(VocabCsvPathRequest {
             deck_id: deck1.id.clone(),
@@ -622,7 +622,7 @@ async fn full_ten_screen_runtime_end_to_end() {
     assert!(pron.spoken);
     assert_eq!(pron.source, "offline_platform_tts");
 
-    let vocab_bak_path = dir.path().join("vocab_backup.json");
+    let vocab_bak_path = data_dir.join("backups").join("vocab_backup.json");
     let vbak = rt
         .vocab_backup(VocabBackupRequest {
             destination_path: vocab_bak_path.display().to_string(),
@@ -677,7 +677,7 @@ async fn full_ten_screen_runtime_end_to_end() {
     let integrity = rt.settings_db_integrity().await.expect("integrity");
     assert!(integrity.integrity_ok);
 
-    let db_bak = dir.path().join("atlas_backup.db");
+    let db_bak = data_dir.join("backups").join("atlas_backup.db");
     let bak_res = rt
         .settings_db_backup(DbBackupRequest {
             destination_path: db_bak.display().to_string(),
@@ -779,6 +779,265 @@ async fn android_platform_strictly_disables_dual_panel() {
         .await
         .expect_err("android must reject desktop_dual_panel");
     assert_eq!(layout_err.code, "validation");
+
+    rt.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn ipc_file_paths_and_persisted_index_roots_enforce_root_confinement() {
+    use atlas_storage::{MetadataStore, UserSettingRecord};
+
+    let outer = tempfile::tempdir().expect("outer");
+    let data_dir = outer.path().join("data");
+    let workspace = outer.path().join("workspace");
+    let outside_dir = outer.path().join("outside");
+    tokio::fs::create_dir_all(&outside_dir)
+        .await
+        .expect("outside dir");
+
+    let outside_mp3 = outside_dir.join("evil.mp3");
+    tokio::fs::write(&outside_mp3, minimal_silent_mp3_bytes())
+        .await
+        .expect("write outside mp3");
+    let outside_file = outside_dir.join("escape.json");
+    let outside_csv = outside_dir.join("escape.csv");
+    let outside_db = outside_dir.join("escape.db");
+
+    let mut cfg = AppConfig::for_data_dir(&data_dir);
+    cfg.platform = PlatformKind::Linux;
+    let rt = AtlasRuntime::bootstrap(cfg.clone(), workspace.clone())
+        .await
+        .expect("bootstrap");
+
+    let deck = rt
+        .vocab_create_deck(VocabCreateDeckRequest {
+            name: "Security".to_owned(),
+            description: None,
+        })
+        .await
+        .expect("deck");
+
+    let traversal = workspace
+        .join("..")
+        .join("outside")
+        .join("escape.json")
+        .display()
+        .to_string();
+
+    // All 9 media/vocab/settings file-path IPC commands MUST reject outside-root, traversal, and empty paths.
+    for bad in [
+        outside_mp3.display().to_string(),
+        traversal.clone(),
+        "   ".to_owned(),
+    ] {
+        assert_eq!(
+            rt.soundboard_import_mp3(SoundboardImportRequest {
+                source_path: bad,
+                name: Some("Bad".to_owned()),
+                category: None,
+                import_mode: "copy_to_library".to_owned(),
+                shortcut: None,
+            })
+            .await
+            .expect_err("outside mp3 must fail")
+            .code,
+            "path_violation"
+        );
+    }
+
+    for bad in [
+        outside_file.display().to_string(),
+        traversal.clone(),
+        String::new(),
+    ] {
+        assert_eq!(
+            rt.soundboard_backup(SoundboardBackupRequest {
+                destination_path: bad.clone(),
+            })
+            .await
+            .expect_err("outside soundboard backup must fail")
+            .code,
+            "path_violation"
+        );
+        assert_eq!(
+            rt.soundboard_restore(SoundboardRestoreRequest {
+                manifest_path: bad.clone(),
+                overwrite_existing: false,
+            })
+            .await
+            .expect_err("outside soundboard restore must fail")
+            .code,
+            "path_violation"
+        );
+        assert_eq!(
+            rt.vocab_backup(VocabBackupRequest {
+                destination_path: bad.clone(),
+            })
+            .await
+            .expect_err("outside vocab backup must fail")
+            .code,
+            "path_violation"
+        );
+        assert_eq!(
+            rt.vocab_restore(VocabRestoreRequest {
+                backup_path: bad,
+                overwrite_decks: false,
+            })
+            .await
+            .expect_err("outside vocab restore must fail")
+            .code,
+            "path_violation"
+        );
+    }
+
+    for bad in [
+        outside_csv.display().to_string(),
+        traversal.clone(),
+        String::new(),
+    ] {
+        assert_eq!(
+            rt.vocab_import_csv(VocabCsvPathRequest {
+                deck_id: deck.id.clone(),
+                csv_path: bad.clone(),
+            })
+            .await
+            .expect_err("outside csv import must fail")
+            .code,
+            "path_violation"
+        );
+        assert_eq!(
+            rt.vocab_export_csv(VocabCsvPathRequest {
+                deck_id: deck.id.clone(),
+                csv_path: bad,
+            })
+            .await
+            .expect_err("outside csv export must fail")
+            .code,
+            "path_violation"
+        );
+    }
+
+    for bad in [outside_db.display().to_string(), traversal, String::new()] {
+        assert_eq!(
+            rt.settings_db_backup(DbBackupRequest {
+                destination_path: bad.clone(),
+            })
+            .await
+            .expect_err("outside db backup must fail")
+            .code,
+            "path_violation"
+        );
+        assert_eq!(
+            rt.settings_db_restore(DbRestoreRequest {
+                backup_path: bad,
+                confirmed: true,
+            })
+            .await
+            .expect_err("outside db restore must fail")
+            .code,
+            "path_violation"
+        );
+    }
+
+    // Write commands MUST NOT overwrite the live SQLite DB or its -wal/-shm sidecars.
+    let live_db = cfg.database_path.display().to_string();
+    let live_wal = format!("{live_db}-wal");
+    let live_shm = format!("{live_db}-shm");
+    for target in [&live_db, &live_wal, &live_shm] {
+        assert_eq!(
+            rt.soundboard_backup(SoundboardBackupRequest {
+                destination_path: (*target).clone(),
+            })
+            .await
+            .expect_err("writing over live DB must fail")
+            .code,
+            "path_violation"
+        );
+        assert_eq!(
+            rt.vocab_backup(VocabBackupRequest {
+                destination_path: (*target).clone(),
+            })
+            .await
+            .expect_err("writing over live DB must fail")
+            .code,
+            "path_violation"
+        );
+        assert_eq!(
+            rt.vocab_export_csv(VocabCsvPathRequest {
+                deck_id: deck.id.clone(),
+                csv_path: (*target).clone(),
+            })
+            .await
+            .expect_err("writing over live DB must fail")
+            .code,
+            "path_violation"
+        );
+        assert_eq!(
+            rt.settings_db_backup(DbBackupRequest {
+                destination_path: (*target).clone(),
+            })
+            .await
+            .expect_err("backing up over live DB must fail")
+            .code,
+            "path_violation"
+        );
+        assert_eq!(
+            rt.settings_db_restore(DbRestoreRequest {
+                backup_path: (*target).clone(),
+                confirmed: true,
+            })
+            .await
+            .expect_err("restoring from live DB must fail")
+            .code,
+            "path_violation"
+        );
+    }
+
+    // Poisoned `atlas.indexer.roots` persisted in SQLite MUST be sanitized on reload/restore
+    // and rejected if explicitly passed to `indexing_start`.
+    assert_eq!(
+        rt.indexing_start(IndexingStartRequest {
+            roots: Some(vec![outside_dir.display().to_string()]),
+        })
+        .await
+        .expect_err("outside indexing root must fail")
+        .code,
+        "path_violation"
+    );
+
+    let poisoned_json = serde_json::to_string(&vec![outside_dir.clone()]).expect("json");
+    rt.storage()
+        .set_setting(&UserSettingRecord {
+            key: "atlas.indexer.roots".to_owned(),
+            value_json: poisoned_json,
+            updated_at: chrono::Utc::now(),
+        })
+        .await
+        .expect("write poisoned setting");
+
+    let poisoned_bak = data_dir.join("backups").join("poisoned.db");
+    rt.settings_db_backup(DbBackupRequest {
+        destination_path: poisoned_bak.display().to_string(),
+    })
+    .await
+    .expect("backup poisoned db");
+    rt.settings_db_restore(DbRestoreRequest {
+        backup_path: poisoned_bak.display().to_string(),
+        confirmed: true,
+    })
+    .await
+    .expect("restore poisoned db");
+
+    let sanitized_settings = rt.settings_get().await.expect("settings after restore");
+    assert_eq!(
+        sanitized_settings.indexed_roots,
+        vec![rt.root_dir().display().to_string()]
+    );
+    let idx_status = rt
+        .indexing_start(IndexingStartRequest { roots: None })
+        .await
+        .expect("indexing_start falls back safely to workspace root");
+    assert_eq!(idx_status.roots, vec![rt.root_dir().display().to_string()]);
 
     rt.shutdown().await.expect("shutdown");
 }

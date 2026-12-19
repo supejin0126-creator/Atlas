@@ -353,7 +353,9 @@ impl AtlasRuntime {
             .map_err(|e| ApiError::new("io", e.to_string()))?;
 
         // Best-effort live index update so new text/markdown files appear in Search/Graph.
-        let _ = self.inner.indexer.index_single_path(&target).await;
+        if let Err(err) = self.inner.indexer.index_single_path(&target).await {
+            tracing::warn!(error = %err, "best-effort live indexing failed after files_create_file");
+        }
 
         let props = self.inner.explorer.inspect_properties(&target).await?;
         let is_fav = self.inner.favorites.contains_favorite(&target).await?;

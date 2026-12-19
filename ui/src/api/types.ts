@@ -8,7 +8,7 @@ export interface AtlasErrorPayload {
 export interface FutureCapabilityStatusDto {
   implemented: boolean;
   enabled?: boolean;
-  provider_name: string;
+  provider_name: string | null;
   message: string;
   planned_capabilities: string[];
 }

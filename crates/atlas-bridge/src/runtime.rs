@@ -2,8 +2,9 @@
 //! thread-safe facade suitable for both Tauri desktop/mobile shells and integration tests.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -32,6 +33,7 @@ use atlas_vocabulary::{
     LocalLearningEngine, LocalPronunciationService, SqliteVocabularyLibrary, VocabularyModule,
 };
 
+use crate::error::{ApiError, ApiResult};
 use crate::future_stubs::{DisabledSyncProvider, InMemoryExtensionHost};
 
 pub(crate) const SETTING_THEME: &str = "atlas.ui.theme";
@@ -323,6 +325,99 @@ impl AtlasRuntime {
         guard.pinned_graph_nodes = pinned;
         Ok(())
     }
+
+    /// Validates that a WebView-supplied local file path stays strictly within either
+    /// Atlas's workspace `root_dir` or internal `data_dir` (spec.md 17.1 & 17.3).
+    ///
+    /// Rejects empty paths, NUL bytes, `..` traversal segments, symlink escapes, and
+    /// any path outside both allowed roots with `code = "path_violation"`.
+    pub(crate) fn resolve_confined_path(&self, raw: &str, field_name: &str) -> ApiResult<PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::new(
+                "path_violation",
+                format!("{field_name} must not be empty"),
+            ));
+        }
+        if trimmed.contains('\0') {
+            return Err(ApiError::new(
+                "path_violation",
+                format!("{field_name} contains NUL byte"),
+            ));
+        }
+        let candidate = Path::new(trimmed);
+        if candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(ApiError::new(
+                "path_violation",
+                format!("{field_name} must not contain parent-directory traversal ('..')"),
+            ));
+        }
+
+        if let Ok(resolved) = atlas_core::validate_within_root(&self.inner.root_dir, candidate) {
+            return Ok(resolved);
+        }
+        if let Ok(resolved) =
+            atlas_core::validate_within_root(&self.inner.config.data_dir, candidate)
+        {
+            return Ok(resolved);
+        }
+
+        Err(ApiError::new(
+            "path_violation",
+            format!("{field_name} must stay within Atlas workspace or data directory"),
+        ))
+    }
+
+    /// Validates a confined write/restore target path and additionally forbids targeting
+    /// the live SQLite database file or its `-wal` / `-shm` / `-journal` sidecars.
+    pub(crate) fn resolve_confined_write_path(
+        &self,
+        raw: &str,
+        field_name: &str,
+    ) -> ApiResult<PathBuf> {
+        let resolved = self.resolve_confined_path(raw, field_name)?;
+        if self.is_live_database_path(&resolved) {
+            return Err(ApiError::new(
+                "path_violation",
+                format!("{field_name} cannot target the live Atlas SQLite database"),
+            ));
+        }
+        Ok(resolved)
+    }
+
+    pub(crate) fn is_live_database_path(&self, candidate: &Path) -> bool {
+        let db_base = atlas_core::validate_within_root(
+            &self.inner.config.data_dir,
+            &self.inner.config.database_path,
+        )
+        .or_else(|_| atlas_core::normalize_lexical(&self.inner.config.database_path))
+        .unwrap_or_else(|_| self.inner.config.database_path.clone());
+
+        let mut protected = Vec::with_capacity(4);
+        protected.push(db_base.clone());
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut os = OsString::from(db_base.as_os_str());
+            os.push(suffix);
+            protected.push(PathBuf::from(os));
+        }
+
+        protected.iter().any(|p| paths_match_platform(candidate, p))
+    }
+}
+
+fn paths_match_platform(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
 }
 
 type PersistedSettingsTuple = (
@@ -373,6 +468,12 @@ async fn load_persisted_settings(
         .get_setting(SETTING_INDEX_ROOTS)
         .await?
         .and_then(|r| serde_json::from_str::<Vec<PathBuf>>(&r.value_json).ok())
+        .map(|paths| {
+            paths
+                .into_iter()
+                .filter_map(|p| atlas_core::validate_within_root(root_dir, &p).ok())
+                .collect::<Vec<_>>()
+        })
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| vec![root_dir.to_path_buf()]);
 

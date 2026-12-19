@@ -73,9 +73,10 @@ describe("AtlasClient typed IPC contract across all 10 screens", () => {
     expect(home.app_info.sync_status.implemented).toBe(false);
     expect(home.modules.length).toBeGreaterThanOrEqual(7);
 
-    // 2. Files + consent enforcement
-    const dir = await client.filesListDir({ path: "/atlas/workspace" });
-    expect(dir.entries.length).toBeGreaterThan(0);
+    // 2. Files + empty initial root resolution + consent enforcement
+    const defaultDir = await client.filesListDir({ path: "" });
+    expect(defaultDir.current_path).toBe("/atlas/workspace");
+    expect(defaultDir.entries.length).toBeGreaterThan(0);
     await expect(
       client.filesDelete("/atlas/workspace/notes.txt", true, false),
     ).rejects.toBeInstanceOf(AtlasApiError);
